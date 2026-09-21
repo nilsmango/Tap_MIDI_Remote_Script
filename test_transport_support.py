@@ -1,4 +1,5 @@
 import ast
+import base64
 import math
 import pathlib
 import re
@@ -123,6 +124,7 @@ def extracted_method(name):
     module = ast.Module(body=[node], type_ignores=[])
     ast.fix_missing_locations(module)
     namespace = {
+        "base64": base64,
         "time": time,
         "math": math,
         "re": re,
@@ -774,7 +776,7 @@ class TransportTests(unittest.TestCase):
             0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
             0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E,
             0x43, 0x45, 0x46, 0x47, 0x4B, 0x4F, 0x52, 0x54,
-            0x55, 0x5A, 0x5C, 0x60, 0x62, 0x65,
+            0x55, 0x58, 0x5A, 0x5C, 0x60, 0x62, 0x65,
         }
         expected_remote_ids = {
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
@@ -782,7 +784,7 @@ class TransportTests(unittest.TestCase):
             0x12, 0x13, 0x17, 0x18, 0x28, 0x29, 0x2A, 0x2B,
             0x2D, 0x30, 0x31, 0x3B, 0x3E, 0x41, 0x42, 0x44,
             0x47, 0x48, 0x49, 0x4A, 0x4C, 0x4D, 0x4E, 0x50,
-            0x51, 0x53, 0x55, 0x56, 0x57, 0x5B, 0x5D, 0x60,
+            0x51, 0x53, 0x55, 0x56, 0x57, 0x58, 0x5B, 0x5D, 0x60,
             0x61, 0x64, 0x6D, 0x7D,
         }
 
@@ -823,9 +825,9 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(dict(constants.SYSEX_CHUNK_MAX_ASSEMBLED_BYTES_BY_ID), expected_limits)
         self.assertEqual(set(expected_chunked), {
             0x0E, 0x0F, 0x10, 0x23, 0x24, 0x31, 0x32, 0x33,
-            0x37, 0x39, 0x3A, 0x3C, 0x3E, 0x52, 0x5C, 0x60,
+            0x37, 0x39, 0x3A, 0x3C, 0x3E, 0x52, 0x58, 0x5C, 0x60,
         })
-        self.assertNotIn(0x58, expected_chunked)
+        self.assertEqual(expected_limits[0x58], 65536)
         self.assertEqual(expected_limits[0x32], 1048576)
         self.assertEqual(expected_limits[0x5C], 524288)
 
@@ -841,13 +843,95 @@ class TransportTests(unittest.TestCase):
             0x3E: ("flin", "browserSearchProgress"),
             0x47: ("setClipPositionFeedback", "clipPlayingPositions"),
             0x55: ("wideSession", "clipSlotDelta"),
+            0x58: ("setSceneName", "sceneNames"),
             0x60: ("grooveEdit", "groovePool"),
         }
         for manufacturer_id, routes in expected.items():
             self.assertEqual(app[manufacturer_id].route, routes[0])
             self.assertEqual(remote[manufacturer_id].route, routes[1])
 
-    def test_protocol_59_mixer_gesture_groups_all_values_into_one_undo(self):
+    def test_scene_names_hide_follow_action_storage_and_preserve_utf8(self):
+        class Scene:
+            def __init__(self, name):
+                self.name = name
+
+        class Harness:
+            FOLLOW_ACTION_NAME_MARKER_RE = re.compile(
+                r"\s*\[TapFA:v1\|([^\]]*)\]"
+            )
+            _strip_follow_action_name_marker = extracted_method(
+                "_strip_follow_action_name_marker"
+            )
+            _send_scene_names = extracted_method("_send_scene_names")
+
+            def __init__(self):
+                self._song = type("Song", (), {"scenes": (
+                    Scene("Intro [TapFA:v1|1|100|next||none|]"),
+                    Scene("Dröp, Main"),
+                )})()
+                self.sent = []
+
+            def song(self):
+                return self._song
+
+            def _send_sys_ex_message(self, payload, manufacturer_id):
+                self.sent.append((payload, manufacturer_id))
+
+        harness = Harness()
+        harness._send_scene_names()
+        expected = ",".join(
+            base64.b64encode(name.encode("utf-8")).decode("ascii")
+            for name in ("Intro", "Dröp, Main")
+        )
+        self.assertEqual(harness.sent, [(expected, 0x58)])
+
+    def test_scene_rename_preserves_hidden_follow_action_marker(self):
+        marker = "[TapFA:v1|2|75|next||stop|]"
+
+        class Scene:
+            def __init__(self, name):
+                self.name = name
+
+        class Harness:
+            FOLLOW_ACTION_NAME_MARKER_RE = re.compile(
+                r"\s*\[TapFA:v1\|([^\]]*)\]"
+            )
+            _follow_action_payload_bytes = extracted_method(
+                "_follow_action_payload_bytes"
+            )
+            _strip_follow_action_name_marker = extracted_method(
+                "_strip_follow_action_name_marker"
+            )
+            _set_scene_name = extracted_method("_set_scene_name")
+
+            def __init__(self):
+                self.scenes = [Scene("Intro"), Scene("Drop " + marker)]
+                self._song = type("Song", (), {"scenes": self.scenes})()
+                self.send_count = 0
+
+            def song(self):
+                return self._song
+
+            def _send_scene_names(self):
+                self.send_count += 1
+
+            def _debug_log(self, message):
+                self.last_error = message
+
+        harness = Harness()
+        payload = "1|".encode("ascii") + base64.b64encode("Néw|Name".encode("utf-8"))
+        harness._set_scene_name([0xF0, 0x58, 0x01] + list(payload) + [0xF7])
+
+        self.assertFalse(hasattr(harness, "last_error"), getattr(harness, "last_error", ""))
+
+        self.assertEqual(harness.scenes[1].name, "Néw|Name " + marker)
+        self.assertEqual(harness.send_count, 1)
+
+        harness._set_scene_name([0xF0, 0x58, 0x01] + list(b"1|!") + [0xF7])
+        self.assertEqual(harness.scenes[1].name, "Néw|Name " + marker)
+        self.assertEqual(harness.send_count, 1)
+
+    def test_protocol_60_mixer_gesture_groups_all_values_into_one_undo(self):
         class Parameter:
             min = 0.0
             max = 1.0
@@ -895,7 +979,7 @@ class TransportTests(unittest.TestCase):
         harness._handle_mixer_control([0xF0, 0x28, 5, 7, 2, 100, 0xF7])
         harness._handle_mixer_control([0xF0, 0x28, 5, 7, 2, 100, 0xF7])
 
-        self.assertEqual(SECRET_VERSION_NUMBER, 59)
+        self.assertEqual(SECRET_VERSION_NUMBER, 60)
         self.assertAlmostEqual(harness.parameter.value, 100.0 / 127.0)
         self.assertEqual(harness.parameter.begin_count, 1)
         self.assertEqual(harness.parameter.end_count, 1)
@@ -1060,12 +1144,12 @@ class TransportTests(unittest.TestCase):
 
         harness = Harness()
         harness.handle_sysex([0xF0, 0x09, 0x01, 0xF7])
-        harness.handle_sysex([0xF0, 0x58, ord("$"), 0x01, 0xF7])
+        harness.handle_sysex([0xF0, 0x59, ord("$"), 0x01, 0xF7])
         harness.handle_sysex([0xF0, 0x7F, 0x01, 0xF7])
 
         self.assertEqual(harness.received, [[0xF0, 0x09, 0x01, 0xF7]])
         self.assertEqual(harness.routes, ["fireClip"])
-        self.assertNotIn(0x58, harness._sysex_buffers)
+        self.assertNotIn(0x59, harness._sysex_buffers)
 
     def test_performance_diagnostics_disabled_path_is_quiet_and_empty(self):
         class FailingClock:
@@ -5443,6 +5527,7 @@ class TransportTests(unittest.TestCase):
                 self.traces = []
                 self.undo_begins = 0
                 self.undo_ends = 0
+                self.events = []
 
             def _begin_undo_step(self):
                 self.undo_begins += 1
@@ -5450,6 +5535,13 @@ class TransportTests(unittest.TestCase):
 
             def _end_undo_step(self, started):
                 self.undo_ends += int(bool(started))
+                self.events.append("undo-end")
+
+            def _parameter_automation_is_enabled(self, _parameter):
+                return False
+
+            def _re_enable_parameter_automation(self, _parameter):
+                self.events.append("re-enable")
 
             def _close_exact_automation_write_attempt(self, state):
                 if state.get("undo_step_started"):
@@ -5489,6 +5581,7 @@ class TransportTests(unittest.TestCase):
             envelope,
             steps,
             ((1.0, 3.0),),
+            automation_should_re_enable=True,
             trace_token="duplicate-1"
         )
 
@@ -5508,6 +5601,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(len(envelope.deletes), 1)
         self.assertEqual(harness.scheduled[0][0], 2)
         self.assertEqual(harness.undo_ends, 1)
+        self.assertEqual(harness.events, ["re-enable", "undo-end"])
         self.assertFalse(state["group_creation_reversed"][2.0])
         self.assertTrue(all(
             not reversed_group

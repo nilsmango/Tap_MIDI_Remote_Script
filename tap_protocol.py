@@ -49,7 +49,7 @@ def _tap_sysex_registry(specs):
     return MappingProxyType(registry)
 
 
-# Keep these v59 tables visibly mirrored with TapSysExRegistry in
+# Keep these v60 tables visibly mirrored with TapSysExRegistry in
 # ProjectMIDI/Model/TapProtocol.swift. Numeric manufacturer IDs are overloaded
 # across directions, so the registries must never be combined.
 TAP_SYSEX_APP_TO_REMOTE_SPECS = (
@@ -103,6 +103,7 @@ TAP_SYSEX_APP_TO_REMOTE_SPECS = (
     _tap_sysex_spec(0x52, "audioClip", "audioClip", "chunkedText", 524288),
     _tap_sysex_spec(0x54, "browserJumpToPage", "browser"),
     _tap_sysex_spec(0x55, "wideSession", "session"),
+    _tap_sysex_spec(0x58, "setSceneName", "session", "chunkedText", 65536),
     _tap_sysex_spec(0x5A, "beginNoteAddTransaction", "selectedClip"),
     _tap_sysex_spec(0x5C, "nativeNoteTransfer", "selectedClip", "chunkedBinary", 524288),
     _tap_sysex_spec(0x60, "grooveEdit", "groove", "chunkedText", 65536),
@@ -157,6 +158,7 @@ TAP_SYSEX_REMOTE_TO_APP_SPECS = (
     _tap_sysex_spec(0x55, "clipSlotDelta", "session", "binary", includes_remote_device_byte=True),
     _tap_sysex_spec(0x56, "projectSnapshotControl", "session", "text", includes_remote_device_byte=True),
     _tap_sysex_spec(0x57, "audioClipPlayback", "audioClip", "text", includes_remote_device_byte=True),
+    _tap_sysex_spec(0x58, "sceneNames", "session", "chunkedText", 262144, includes_remote_device_byte=True),
     _tap_sysex_spec(0x5B, "noteAddResult", "selectedClip", "chunkedText", 262144, includes_remote_device_byte=True),
     _tap_sysex_spec(0x5D, "bankList", "device", "text", includes_remote_device_byte=True),
     _tap_sysex_spec(0x60, "groovePool", "groove", "chunkedText", 262144, includes_remote_device_byte=True),

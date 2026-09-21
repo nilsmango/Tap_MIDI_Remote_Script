@@ -41,6 +41,7 @@ from .automation import (
 from Live.Clip import MidiNoteSpecification
 
 import threading
+import base64
 import random
 import re
 import math
@@ -60,7 +61,7 @@ import time
 from types import MappingProxyType
 
 
-secret_version_number = 59
+secret_version_number = 60
 
 
 mixer, transport = None, None
@@ -7325,6 +7326,7 @@ class Tap(ControlSurface):
         self._on_follow_action_topology_changed()
 
     def _on_follow_action_scene_topology_changed(self):
+        self._send_scene_names()
         self._on_follow_action_topology_changed()
 
     def _on_follow_action_topology_changed(self):
@@ -7391,6 +7393,7 @@ class Tap(ControlSurface):
         self._update_metronome()
         self._send_re_enable_automation_enabled()
         self._update_mixer_and_tracks()
+        self._send_scene_names()
         self._sync_group_fold_state_listeners()
         self._send_selected_track_state()
         # Send repeat feedback after the selected-track message so Tap cannot
@@ -7418,6 +7421,44 @@ class Tap(ControlSurface):
             ),
             0x4E
         )
+
+    def _send_scene_names(self):
+        # v60 0x58 mirrors TapSceneNameWire: comma-delimited Base64 UTF-8.
+        names = (
+            self._strip_follow_action_name_marker(getattr(scene, "name", ""))
+            for scene in self.song().scenes
+        )
+        self._send_sys_ex_message(
+            ",".join(base64.b64encode(name.encode("utf-8")).decode("ascii")
+                     for name in names),
+            0x58
+        )
+
+    def _set_scene_name(self, message):
+        try:
+            # v60 0x58 mirrors TapSceneNameWire: index|Base64 UTF-8 name.
+            raw_payload = bytes(
+                self._follow_action_payload_bytes(message)
+            ).decode("ascii")
+            fields = raw_payload.split("|")
+            if len(fields) != 2:
+                return
+            scene_index = int(fields[0])
+            scenes = list(self.song().scenes)
+            if scene_index < 0 or scene_index >= len(scenes):
+                return
+            scene = scenes[scene_index]
+            raw_name = str(getattr(scene, "name", ""))
+            marker_match = self.FOLLOW_ACTION_NAME_MARKER_RE.search(raw_name)
+            marker = marker_match.group(0) if marker_match else ""
+            display_name = self._strip_follow_action_name_marker(
+                base64.b64decode(fields[1], validate=True).decode("utf-8")
+            )
+            scene.name = display_name + marker
+            self._send_scene_names()
+        except Exception as error:
+            self._debug_log("Scene rename failed: {}".format(error))
+            return
 
     def _re_enable_automation_value(self):
         try:
@@ -12780,7 +12821,7 @@ class Tap(ControlSurface):
             self._finish_mixer_control_gesture(key)
 
     def _handle_mixer_control(self, message):
-        # Strict v59 order mirrored by TapMixerControlWire:
+        # Strict v60 order mirrored by TapMixerControlWire:
         # F0, 28, channel, CC, gesture state, 7-bit value, F7.
         if (len(message) != 7 or message[0] != 0xF0 or message[1] != 0x28
                 or message[-1] != 0xF7):
@@ -13422,6 +13463,12 @@ class Tap(ControlSurface):
             self._on_follow_action_name_changed()
         return listener
 
+    def _make_follow_action_scene_name_listener(self):
+        def listener():
+            self._send_scene_names()
+            self._on_follow_action_name_changed()
+        return listener
+
     def _make_follow_action_clip_timing_listener(self):
         def listener():
             self._on_follow_action_timing_changed()
@@ -13512,18 +13559,13 @@ class Tap(ControlSurface):
             scenes = self.song().scenes
             for scene_index, scene in enumerate(scenes):
                 key = self._live_object_identity(scene)
-                scene_has_marker = bool(self.FOLLOW_ACTION_NAME_MARKER_RE.search(str(getattr(scene, "name", ""))))
-                scene_has_rule = self._follow_action_key("scene", None, scene_index) in self._follow_action_rules
-                if not scene_has_marker and not scene_has_rule:
-                    self._remove_named_object_listener(self._follow_action_scene_name_listeners, key)
-                    continue
                 expected_scene_keys.add(key)
                 existing = self._follow_action_scene_name_listeners.get(key)
                 if existing and existing[0] is scene:
                     continue
                 self._remove_named_object_listener(self._follow_action_scene_name_listeners, key)
                 try:
-                    listener = self._make_follow_action_name_listener()
+                    listener = self._make_follow_action_scene_name_listener()
                     add_listener = getattr(scene, "add_name_listener", None)
                     has_listener = getattr(scene, "name_has_listener", None)
                     if add_listener and (not has_listener or not has_listener(listener)):
@@ -15234,6 +15276,9 @@ class Tap(ControlSurface):
             return
         if len(message) >= 2 and route == "wideSession":
             self._handle_wide_session_command(message)
+            return
+        if len(message) >= 2 and route == "setSceneName":
+            self._set_scene_name(message)
             return
         if len(message) >= 2 and route == "beginNoteAddTransaction":
             decoded = self._decode_wide_index_message(message, prefix_count=0, index_count=2)
@@ -19863,9 +19908,9 @@ class Tap(ControlSurface):
         Live resets the outgoing controls of a point when an endpoint to its
         right is deleted. Reconstruction has already extended each interval
         left through that connected curved chain and stopped at a linear
-        boundary. Recreate the complete interval right-to-left in one callback
-        and one undo step: unlike transport and generated-shape streaming, an
-        already decoded local edit does not need per-batch scheduler delays.
+        boundary. Recreate the complete interval right-to-left in one callback.
+        Live can still expose the preceding clear callback as a separate Undo
+        entry despite the surrounding undo group.
         """
         intervals = tuple(intervals or ())
         if not intervals:
@@ -20037,6 +20082,17 @@ class Tap(ControlSurface):
                         "group_creation_reversed"
                     ]):
                 raise RuntimeError("range creation failed")
+            # Clearing the last event can put Live's parameter into the
+            # overridden state. Restore automation as part of the creation
+            # callback, before the undo lease closes; the later response is
+            # observational and must not add a separate re-enable Undo item.
+            if (state.get("automation_should_re_enable", False)
+                    and not self._parameter_automation_is_enabled(
+                        state["context"]["device_param"]
+                    )):
+                self._re_enable_parameter_automation(
+                    state["context"]["device_param"]
+                )
             state["completed"] = True
             self._close_exact_automation_write_attempt(state)
             self._automation_trace(
