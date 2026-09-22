@@ -399,6 +399,9 @@ class Tap(ControlSurface):
             self._parameter_source_listener = None
             self._bank_parameter_source_device = None
             self._bank_parameter_source_listener = None
+            self._native_parameter_cache_device = None
+            self._native_parameter_cache = ()
+            self._native_parameter_cache_ids = frozenset()
             self._wavetable_virtual_property_listeners = []
             self._dynamic_parameter_state_listeners = []
             self._dynamic_parameter_refresh_pending = False
@@ -3072,7 +3075,7 @@ class Tap(ControlSurface):
         selected_device = selected_device or self._selected_device()
         try:
             native_parameters = self._native_parameters_for_device(selected_device)
-            if any(native_parameter is parameter for native_parameter in native_parameters):
+            if id(parameter) in self._native_parameter_cache_ids:
                 return False
             # Decorator parameters such as Simpler's Preserve/Loop Mode are
             # Python wrappers.  Some of them compare equal to their host value,
@@ -3090,7 +3093,24 @@ class Tap(ControlSurface):
         except Exception:
             return True
 
+    def _invalidate_native_parameter_cache(self):
+        self._native_parameter_cache_device = None
+        self._native_parameter_cache = ()
+        self._native_parameter_cache_ids = frozenset()
+
     def _native_parameters_for_device(self, device):
+        # Value-listener callbacks use this to validate the current encoder
+        # mapping. Cache the Live parameter traversal until topology or the
+        # parameter source changes, rather than repeating it per callback.
+        if device is None:
+            return ()
+        cached_device = getattr(self, '_native_parameter_cache_device', None)
+        if cached_device is not None:
+            try:
+                if device is cached_device or device == cached_device:
+                    return self._native_parameter_cache
+            except Exception:
+                pass
         parameters = list(getattr(device, 'parameters', ()))
         try:
             if self._is_simpler_device(device):
@@ -3103,7 +3123,12 @@ class Tap(ControlSurface):
                     )
         except Exception:
             pass
-        return tuple(parameters)
+        self._native_parameter_cache_device = device
+        self._native_parameter_cache = tuple(parameters)
+        self._native_parameter_cache_ids = frozenset(
+            id(parameter) for parameter in parameters
+        )
+        return self._native_parameter_cache
 
     def _current_bank_parameter_for_control(self, selected_device, control_index):
         try:
@@ -3118,9 +3143,10 @@ class Tap(ControlSurface):
                 if self._parameter_is_tap_virtual(bank_param, selected_device):
                     return bank_param
                 if bank_param and liveobj_valid(bank_param):
-                    if selected_device and hasattr(selected_device, 'parameters'):
+                    if selected_device is not None and liveobj_valid(selected_device):
                         native_parameters = self._native_parameters_for_device(selected_device)
-                        if not any(device_param == bank_param for device_param in native_parameters):
+                        if (id(bank_param) not in self._native_parameter_cache_ids
+                                and not any(device_param == bank_param for device_param in native_parameters)):
                             return None
                     return bank_param
         except Exception:
@@ -3153,10 +3179,11 @@ class Tap(ControlSurface):
         # constant-time; rebuilding a complete bank is only a fallback during
         # the brief remapping window after a device or bank change.
         mapped_param = self._mapped_parameter_for_device_control(control_index)
-        if mapped_param and selected_device and hasattr(selected_device, 'parameters'):
+        if mapped_param and selected_device is not None and liveobj_valid(selected_device):
             try:
                 native_parameters = self._native_parameters_for_device(selected_device)
-                if not any(device_param == mapped_param for device_param in native_parameters):
+                if (id(mapped_param) not in self._native_parameter_cache_ids
+                        and not any(device_param == mapped_param for device_param in native_parameters)):
                     mapped_param = None
             except Exception:
                 mapped_param = None
@@ -4085,6 +4112,7 @@ class Tap(ControlSurface):
         self.schedule_message(1, self._sync_simpler_pad_slicing)
 
     def _on_simpler_sample_changed(self):
+        self._invalidate_native_parameter_cache()
         device = self._simpler_device
         self._remove_simpler_listeners()
         if liveobj_valid(device):
@@ -4116,6 +4144,7 @@ class Tap(ControlSurface):
         self._send_simpler_action_feedback_all()
 
     def _on_simpler_configuration_changed(self):
+        self._invalidate_native_parameter_cache()
         self.schedule_message(1, self._sync_simpler_pad_slicing)
         self._send_simpler_state()
         self._invalidate_track_sliced_simpler()
@@ -5413,6 +5442,7 @@ class Tap(ControlSurface):
 
     @subject_slot('device')
     def _on_device_changed(self, send_device_navigation=True):
+        self._invalidate_native_parameter_cache()
         self._invalidate_track_sliced_simpler()
         self._remove_wavetable_virtual_property_listeners()
         self._remove_dynamic_parameter_state_listeners()
@@ -6412,6 +6442,7 @@ class Tap(ControlSurface):
             return
 
         try:
+            self._invalidate_native_parameter_cache()
             self._device.invalidate_parameter_bank_cache()
             if hasattr(self._device, 'update'):
                 self._device.update()
@@ -7489,6 +7520,7 @@ class Tap(ControlSurface):
             return False
 
         old_song = self.song_instance
+        self._invalidate_native_parameter_cache()
         self._invalidate_deferred_remote_refreshes()
         self.stop_step_seq()
         self._remove_drum_pad_name_listeners()
@@ -27309,6 +27341,7 @@ class Tap(ControlSurface):
 
     def disconnect(self):
         # Cancel all pending timers
+        self._invalidate_native_parameter_cache()
         self._invalidate_deferred_remote_refreshes()
         self._remove_selected_track_device_topology_listener()
         self._remove_group_fold_state_listeners()

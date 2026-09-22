@@ -1749,6 +1749,82 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(harness._selected_track_device_topology_bindings, [])
         self.assertEqual(harness.chain.listeners, {})
 
+    def test_mapped_parameter_feedback_reuses_native_device_membership(self):
+        comparisons = [0]
+
+        class Parameter:
+            def __eq__(self, other):
+                comparisons[0] += 1
+                return self is other
+
+        class Device:
+            def __init__(self):
+                self.reads = 0
+                self.values = tuple(Parameter() for _ in range(512))
+
+            @property
+            def parameters(self):
+                self.reads += 1
+                return self.values
+
+        class Harness:
+            _native_parameters_for_device = extracted_method(
+                "_native_parameters_for_device"
+            )
+            _invalidate_native_parameter_cache = extracted_method(
+                "_invalidate_native_parameter_cache"
+            )
+            _current_connected_parameter_for_control = extracted_method(
+                "_current_connected_parameter_for_control"
+            )
+
+            def __init__(self, device):
+                self.device = device
+                self.mapped = device.values[-1]
+                self._invalidate_native_parameter_cache()
+
+            def _is_simpler_device(self, _device):
+                return False
+
+            def _track_device_is_selected(self):
+                return False
+
+            def _simpler_main_active(self):
+                return False
+
+            def _selected_device(self):
+                return self.device
+
+            def _mapped_parameter_for_device_control(self, _index):
+                return self.mapped
+
+            def _current_bank_parameter_for_control(self, *_args):
+                return None
+
+        device = Device()
+        harness = Harness(device)
+        for _ in range(100):
+            self.assertIs(
+                harness._current_connected_parameter_for_control(0),
+                harness.mapped
+            )
+        self.assertEqual(device.reads, 1)
+        self.assertEqual(comparisons[0], 0)
+
+        device.values = tuple(Parameter() for _ in range(512))
+        harness.mapped = device.values[-1]
+        harness._invalidate_native_parameter_cache()
+        self.assertIs(harness._current_connected_parameter_for_control(0), harness.mapped)
+        self.assertEqual(device.reads, 2)
+
+        next_device = Device()
+        harness.device = next_device
+        self.assertIsNone(harness._current_connected_parameter_for_control(0))
+        self.assertEqual(next_device.reads, 1)
+        harness.mapped = next_device.values[-1]
+        self.assertIs(harness._current_connected_parameter_for_control(0), harness.mapped)
+        self.assertEqual(next_device.reads, 1)
+
     def test_disconnect_and_set_replacement_invalidate_deferred_refreshes(self):
         source = SOURCE.read_text(encoding="utf-8")
         disconnect = next(
