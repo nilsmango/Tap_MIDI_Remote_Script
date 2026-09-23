@@ -859,6 +859,11 @@ class TransportTests(unittest.TestCase):
         class Scene:
             def __init__(self, name):
                 self.name = name
+                self.tempo_enabled = False
+                self.tempo = -1
+                self.time_signature_enabled = False
+                self.time_signature_numerator = -1
+                self.time_signature_denominator = -1
 
         class Harness:
             FOLLOW_ACTION_NAME_MARKER_RE = re.compile(
@@ -874,6 +879,11 @@ class TransportTests(unittest.TestCase):
                     Scene("Intro [TapFA:v1|1|100|next||none|]"),
                     Scene("Dröp, Main"),
                 )})()
+                self._song.scenes[1].tempo_enabled = True
+                self._song.scenes[1].tempo = 128.5
+                self._song.scenes[1].time_signature_enabled = True
+                self._song.scenes[1].time_signature_numerator = 7
+                self._song.scenes[1].time_signature_denominator = 8
                 self.sent = []
 
             def song(self):
@@ -884,10 +894,7 @@ class TransportTests(unittest.TestCase):
 
         harness = Harness()
         harness._send_scene_names()
-        expected = ",".join(
-            base64.b64encode(name.encode("utf-8")).decode("ascii")
-            for name in ("Intro", "Dröp, Main")
-        )
+        expected = "SW50cm8=:-1:-1:-1,RHLDtnAsIE1haW4=:128.5:7:8"
         self.assertEqual(harness.sent, [(expected, 0x58)])
 
     def test_scene_rename_preserves_hidden_follow_action_marker(self):
@@ -924,7 +931,7 @@ class TransportTests(unittest.TestCase):
                 self.last_error = message
 
         harness = Harness()
-        payload = "1|".encode("ascii") + base64.b64encode("Néw|Name".encode("utf-8"))
+        payload = "1|N|".encode("ascii") + base64.b64encode("Néw|Name".encode("utf-8"))
         harness._set_scene_name([0xF0, 0x58, 0x01] + list(payload) + [0xF7])
 
         self.assertFalse(hasattr(harness, "last_error"), getattr(harness, "last_error", ""))
@@ -932,9 +939,103 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(harness.scenes[1].name, "Néw|Name " + marker)
         self.assertEqual(harness.send_count, 1)
 
-        harness._set_scene_name([0xF0, 0x58, 0x01] + list(b"1|!") + [0xF7])
+        harness._set_scene_name([0xF0, 0x58, 0x01] + list(b"1|N|!") + [0xF7])
         self.assertEqual(harness.scenes[1].name, "Néw|Name " + marker)
         self.assertEqual(harness.send_count, 1)
+
+    def test_scene_tempo_and_signature_edits_validate_and_refresh(self):
+        class Scene:
+            tempo_enabled = False
+            time_signature_enabled = False
+            tempo = -1
+            time_signature_numerator = -1
+            time_signature_denominator = -1
+
+        class Harness:
+            _follow_action_payload_bytes = extracted_method("_follow_action_payload_bytes")
+            _set_scene_name = extracted_method("_set_scene_name")
+
+            def __init__(self):
+                self.scene = Scene()
+                self._song = type("Song", (), {"scenes": [self.scene]})()
+                self.refreshes = 0
+
+            def song(self):
+                return self._song
+
+            def _send_scene_names(self):
+                self.refreshes += 1
+
+            def _debug_log(self, message):
+                self.last_error = message
+
+        harness = Harness()
+        def send(payload):
+            harness._set_scene_name([0xF0, 0x58, 0x01] + list(payload.encode("ascii")) + [0xF7])
+
+        send("0|T|128.5")
+        send("0|S|7|8")
+        self.assertTrue(harness.scene.tempo_enabled)
+        self.assertEqual(harness.scene.tempo, 128.5)
+        self.assertTrue(harness.scene.time_signature_enabled)
+        self.assertEqual((harness.scene.time_signature_numerator, harness.scene.time_signature_denominator), (7, 8))
+        self.assertEqual(harness.refreshes, 2)
+        send("0|S|7|3")
+        send("0|T|1000")
+        self.assertEqual(harness.refreshes, 2)
+        send("0|T|-1")
+        send("0|S|-1|-1")
+        self.assertFalse(harness.scene.tempo_enabled)
+        self.assertFalse(harness.scene.time_signature_enabled)
+        self.assertEqual(harness.refreshes, 4)
+
+    def test_scene_property_listeners_coalesce_and_are_removed(self):
+        class Scene:
+            def __init__(self):
+                self.listeners = {}
+
+            def __getattr__(self, name):
+                if name.startswith("add_") and name.endswith("_listener"):
+                    property_name = name[4:-9]
+                    return lambda listener: self.listeners.setdefault(property_name, set()).add(listener)
+                if name.startswith("remove_") and name.endswith("_listener"):
+                    property_name = name[7:-9]
+                    return lambda listener: self.listeners[property_name].remove(listener)
+                if name.endswith("_has_listener"):
+                    property_name = name[:-13]
+                    return lambda listener: listener in self.listeners.get(property_name, set())
+                raise AttributeError(name)
+
+        class Harness:
+            _on_scene_property_changed = extracted_method("_on_scene_property_changed")
+            _ensure_scene_property_listeners = extracted_method("_ensure_scene_property_listeners")
+            _remove_scene_property_listeners = extracted_method("_remove_scene_property_listeners")
+            was_initialized = True
+
+            def __init__(self):
+                self._scene_property_listeners = {}
+                self._scene_metadata_refresh_scheduled = False
+                self.callbacks = []
+                self.sent = 0
+
+            def schedule_message(self, ticks, callback):
+                self.callbacks.append(callback)
+
+            def _send_scene_names(self):
+                self.sent += 1
+
+        harness = Harness()
+        scene = Scene()
+        harness._ensure_scene_property_listeners(1, scene)
+        self.assertEqual(len(scene.listeners), 5)
+        for listener in scene.listeners["tempo"]:
+            listener()
+            listener()
+        self.assertEqual(len(harness.callbacks), 1)
+        harness.callbacks.pop()()
+        self.assertEqual(harness.sent, 1)
+        harness._remove_scene_property_listeners(1)
+        self.assertTrue(all(not listeners for listeners in scene.listeners.values()))
 
     def test_protocol_60_mixer_gesture_groups_all_values_into_one_undo(self):
         class Parameter:

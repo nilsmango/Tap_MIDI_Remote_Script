@@ -434,6 +434,8 @@ class Tap(ControlSurface):
             self._follow_action_scene_triggered_listeners = {}
             self._follow_action_clip_slot_runtime_listeners = {}
             self._follow_action_scene_name_listeners = {}
+            self._scene_property_listeners = {}
+            self._scene_metadata_refresh_scheduled = False
             self._follow_action_clip_name_listeners = {}
             self._follow_action_clip_has_clip_listeners = {}
             self._follow_action_clip_timing_listeners = {}
@@ -7450,41 +7452,71 @@ class Tap(ControlSurface):
         )
 
     def _send_scene_names(self):
-        # v60 0x58 mirrors TapSceneNameWire: comma-delimited Base64 UTF-8.
-        names = (
-            self._strip_follow_action_name_marker(getattr(scene, "name", ""))
-            for scene in self.song().scenes
-        )
+        # v60 0x58 mirrors TapSceneNameWire: name:tempo:numerator:denominator.
+        # Disabled values are -1; the name remains Base64 UTF-8.
+        records = []
+        for scene in self.song().scenes:
+            name = self._strip_follow_action_name_marker(getattr(scene, "name", ""))
+            tempo = float(scene.tempo) if scene.tempo_enabled else -1
+            numerator = int(scene.time_signature_numerator) if scene.time_signature_enabled else -1
+            denominator = int(scene.time_signature_denominator) if scene.time_signature_enabled else -1
+            records.append("{}:{}:{}:{}".format(
+                base64.b64encode(name.encode("utf-8")).decode("ascii"),
+                tempo, numerator, denominator
+            ))
         self._send_sys_ex_message(
-            ",".join(base64.b64encode(name.encode("utf-8")).decode("ascii")
-                     for name in names),
+            ",".join(records),
             0x58
         )
 
     def _set_scene_name(self, message):
         try:
-            # v60 0x58 mirrors TapSceneNameWire: index|Base64 UTF-8 name.
+            # v60 0x58: index|N|Base64 name, index|T|tempo,
+            # or index|S|numerator|denominator. -1 disables a value.
             raw_payload = bytes(
                 self._follow_action_payload_bytes(message)
             ).decode("ascii")
             fields = raw_payload.split("|")
-            if len(fields) != 2:
+            if len(fields) not in (3, 4):
                 return
             scene_index = int(fields[0])
             scenes = list(self.song().scenes)
             if scene_index < 0 or scene_index >= len(scenes):
                 return
             scene = scenes[scene_index]
-            raw_name = str(getattr(scene, "name", ""))
-            marker_match = self.FOLLOW_ACTION_NAME_MARKER_RE.search(raw_name)
-            marker = marker_match.group(0) if marker_match else ""
-            display_name = self._strip_follow_action_name_marker(
-                base64.b64decode(fields[1], validate=True).decode("utf-8")
-            )
-            scene.name = display_name + marker
+            if fields[1] == "N" and len(fields) == 3:
+                raw_name = str(getattr(scene, "name", ""))
+                marker_match = self.FOLLOW_ACTION_NAME_MARKER_RE.search(raw_name)
+                marker = marker_match.group(0) if marker_match else ""
+                display_name = self._strip_follow_action_name_marker(
+                    base64.b64decode(fields[2], validate=True).decode("utf-8")
+                )
+                scene.name = display_name + marker
+            elif fields[1] == "T" and len(fields) == 3:
+                tempo = float(fields[2])
+                if tempo == -1:
+                    scene.tempo_enabled = False
+                elif 20 <= tempo <= 999:
+                    scene.tempo_enabled = True
+                    scene.tempo = tempo
+                else:
+                    return
+            elif fields[1] == "S" and len(fields) == 4:
+                numerator = int(fields[2])
+                denominator = int(fields[3])
+                if numerator == -1 and denominator == -1:
+                    scene.time_signature_enabled = False
+                elif 1 <= numerator <= 99 and denominator in (1, 2, 4, 8, 16):
+                    scene.time_signature_enabled = True
+                    scene.time_signature_numerator = numerator
+                    scene.time_signature_denominator = denominator
+                else:
+                    return
+            else:
+                return
             self._send_scene_names()
         except Exception as error:
-            self._debug_log("Scene rename failed: {}".format(error))
+            self._debug_log("Scene edit failed: {}".format(error))
             return
 
     def _re_enable_automation_value(self):
@@ -13499,6 +13531,51 @@ class Tap(ControlSurface):
             self._on_follow_action_name_changed()
         return listener
 
+    def _on_scene_property_changed(self):
+        if self._scene_metadata_refresh_scheduled:
+            return
+        self._scene_metadata_refresh_scheduled = True
+
+        def send_if_current():
+            self._scene_metadata_refresh_scheduled = False
+            if self.was_initialized:
+                self._send_scene_names()
+
+        self.schedule_message(1, send_if_current)
+
+    def _remove_scene_property_listeners(self, key):
+        info = self._scene_property_listeners.pop(key, None)
+        if not info:
+            return
+        scene, listeners = info
+        for property_name, listener in listeners.items():
+            try:
+                remove_listener = getattr(scene, "remove_{}_listener".format(property_name))
+                has_listener = getattr(scene, "{}_has_listener".format(property_name), None)
+                if not has_listener or has_listener(listener):
+                    remove_listener(listener)
+            except Exception:
+                pass
+
+    def _ensure_scene_property_listeners(self, key, scene):
+        existing = self._scene_property_listeners.get(key)
+        if existing and existing[0] is scene:
+            return
+        self._remove_scene_property_listeners(key)
+        listeners = {}
+        for property_name in (
+            "tempo_enabled", "tempo", "time_signature_enabled",
+            "time_signature_numerator", "time_signature_denominator"
+        ):
+            try:
+                listener = self._on_scene_property_changed
+                add_listener = getattr(scene, "add_{}_listener".format(property_name))
+                add_listener(listener)
+                listeners[property_name] = listener
+            except Exception:
+                pass
+        self._scene_property_listeners[key] = (scene, listeners)
+
     def _make_follow_action_clip_timing_listener(self):
         def listener():
             self._on_follow_action_timing_changed()
@@ -13590,6 +13667,7 @@ class Tap(ControlSurface):
             for scene_index, scene in enumerate(scenes):
                 key = self._live_object_identity(scene)
                 expected_scene_keys.add(key)
+                self._ensure_scene_property_listeners(key, scene)
                 existing = self._follow_action_scene_name_listeners.get(key)
                 if existing and existing[0] is scene:
                     continue
@@ -13645,6 +13723,9 @@ class Tap(ControlSurface):
         for key in list(self._follow_action_scene_name_listeners.keys()):
             if key not in expected_scene_keys:
                 self._remove_named_object_listener(self._follow_action_scene_name_listeners, key)
+        for key in list(self._scene_property_listeners.keys()):
+            if key not in expected_scene_keys:
+                self._remove_scene_property_listeners(key)
         for key in list(self._follow_action_clip_name_listeners.keys()):
             if key not in expected_clip_keys:
                 self._remove_named_object_listener(self._follow_action_clip_name_listeners, key)
@@ -13655,6 +13736,8 @@ class Tap(ControlSurface):
                 self._remove_follow_action_clip_timing_listeners(key)
 
     def _remove_follow_action_name_listeners(self):
+        for key in list(self._scene_property_listeners.keys()):
+            self._remove_scene_property_listeners(key)
         for key in list(self._follow_action_scene_name_listeners.keys()):
             self._remove_named_object_listener(self._follow_action_scene_name_listeners, key)
         for key in list(self._follow_action_clip_name_listeners.keys()):
