@@ -4,10 +4,13 @@ import math
 import pathlib
 import re
 import struct
+import tempfile
 import time
 import unittest
 from collections import namedtuple
 from types import MappingProxyType
+
+from tap_wave import PCM16MonoWaveReader
 
 
 SOURCE = pathlib.Path(__file__).with_name("Tap.py")
@@ -6939,6 +6942,135 @@ class TransportTests(unittest.TestCase):
         ]
         self.assertTrue(any(value.startswith("B|") for value in literal_strings))
         self.assertTrue(any(value.startswith("E|") for value in literal_strings))
+
+    def test_project_snapshot_replays_unchanged_track_metadata(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        snapshot = next(
+            node for node in tap_class_node().body
+            if isinstance(node, ast.FunctionDef) and node.name == "_send_current_project_state"
+        )
+        snapshot_source = ast.get_source_segment(source, snapshot)
+        self.assertIn("self._update_mixer_and_tracks(force_metadata=True)", snapshot_source)
+
+        class Track:
+            name = "1 MIDI"
+            color = 0
+            is_grouped = False
+            has_audio_input = False
+            has_audio_output = True
+            clip_slots = []
+
+            def color_has_listener(self, _):
+                return True
+
+            def name_has_listener(self, _):
+                return True
+
+        class Harness:
+            _update_mixer_and_tracks = extracted_method("_update_mixer_and_tracks")
+
+            def __init__(self):
+                self.track = Track()
+                self._track_list_signature = None
+                self._track_level_listeners = {}
+                self._return_level_listeners = {}
+                self._master_level_listeners = {}
+                self._last_meter_values = {}
+                self._last_meter_activity_times = {}
+                self.sent = []
+
+            def song(self):
+                return type("Song", (), {
+                    "tracks": [self.track],
+                    "return_tracks": [],
+                    "master_track": Track(),
+                })()
+
+            def _format_track_name_for_display(self, name):
+                return name
+
+            def _escape_sysex_string(self, name):
+                return name
+
+            def _make_color_string(self, _):
+                return "(0,0,0)"
+
+            def _send_sys_ex_message(self, payload, manufacturer_id):
+                self.sent.append((manufacturer_id, payload))
+
+            def _send_track_input_states(self, _):
+                self.sent.append((0x0C, "0"))
+
+            def _send_group_fold_states_if_changed(self, _):
+                pass
+
+            def _sync_group_fold_state_listeners(self, _):
+                pass
+
+            def _set_up_mixer_controls(self):
+                pass
+
+            def _on_color_name_changed(self):
+                pass
+
+        harness = Harness()
+        harness._update_mixer_and_tracks()
+        first_send = list(harness.sent)
+        harness._update_mixer_and_tracks()
+        self.assertEqual(harness.sent, first_send)
+        harness._update_mixer_and_tracks(force_metadata=True)
+        self.assertEqual(harness.sent, first_send + first_send)
+        self.assertIn((0x02, "1 MIDI"), first_send)
+
+    def test_pcm_wave_reader_has_no_audioop_dependency(self):
+        imports = [
+            alias.name
+            for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        ]
+        self.assertNotIn("wave", imports)
+        self.assertNotIn("audioop", imports)
+
+        samples = struct.pack("<4h", -32768, -12, 0, 32767)
+        fmt = struct.pack("<HHIIHH", 1, 1, 4000, 8000, 2, 16)
+        body = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
+        body += b"data" + struct.pack("<I", len(samples)) + samples
+        with tempfile.NamedTemporaryFile() as audio_file:
+            audio_file.write(b"RIFF" + struct.pack("<I", len(body)) + body)
+            audio_file.flush()
+            with PCM16MonoWaveReader(audio_file.name) as reader:
+                self.assertEqual(reader.getnframes(), 4)
+                self.assertEqual(reader.readframes(2), samples[:4])
+                self.assertEqual(reader.tell(), 2)
+                self.assertEqual(reader.readframes(9), samples[4:])
+                self.assertEqual(reader.readframes(1), b"")
+
+    def test_pcm_wave_reader_rejects_other_formats_and_truncation(self):
+        with tempfile.NamedTemporaryFile() as audio_file:
+            audio_file.write(b"RIFF\x00\x00\x00\x00WAVE")
+            audio_file.flush()
+            with self.assertRaises(ValueError):
+                PCM16MonoWaveReader(audio_file.name)
+
+        fmt = struct.pack("<HHIIHH", 1, 2, 4000, 16000, 4, 16)
+        body = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
+        body += b"data" + struct.pack("<I", 4) + b"\x00\x00"
+        with tempfile.NamedTemporaryFile() as audio_file:
+            audio_file.write(b"RIFF" + struct.pack("<I", len(body)) + body)
+            audio_file.flush()
+            with self.assertRaises(ValueError):
+                PCM16MonoWaveReader(audio_file.name)
+
+        mono_fmt = struct.pack("<HHIIHH", 1, 1, 4000, 8000, 2, 16)
+        truncated_body = b"WAVEfmt " + struct.pack("<I", len(mono_fmt)) + mono_fmt
+        truncated_body += b"data" + struct.pack("<I", 4) + b"\x00\x00"
+        with tempfile.NamedTemporaryFile() as audio_file:
+            audio_file.write(b"RIFF" + struct.pack("<I", len(truncated_body) + 2) + truncated_body)
+            audio_file.flush()
+            with PCM16MonoWaveReader(audio_file.name) as reader:
+                with self.assertRaises(EOFError):
+                    reader.readframes(2)
 
     def test_velocity_deviation_has_a_dedicated_signed_flag(self):
         harness = NoteCodecHarness()

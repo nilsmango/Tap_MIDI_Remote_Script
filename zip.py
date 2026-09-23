@@ -16,6 +16,7 @@ zip_path = distribution_dir / "Tap.zip"
 # build works from any checkout location and Unicode normalization is irrelevant.
 runtime_files = (
     "tap_runtime.py",
+    "tap_wave.py",
     "device_banks.py",
     "tap_protocol.py",
     "automation.py",

@@ -50,12 +50,8 @@ import shutil
 import struct
 import subprocess
 import tempfile
-import wave
 from urllib.parse import unquote, urlparse
-try:
-    import audioop
-except ImportError:
-    audioop = None
+from .tap_wave import PCM16MonoWaveReader
 from itertools import zip_longest
 import time
 from types import MappingProxyType
@@ -5232,7 +5228,7 @@ class Tap(ControlSurface):
                 time.sleep(0.05)
             if process.returncode:
                 raise subprocess.CalledProcessError(process.returncode, process.args)
-            with wave.open(converted_path, 'rb') as audio_file:
+            with PCM16MonoWaveReader(converted_path) as audio_file:
                 frame_count = audio_file.getnframes()
                 point_count = max(1, min(512, frame_count))
                 for point_index in range(point_count):
@@ -5247,8 +5243,6 @@ class Tap(ControlSurface):
                     frame_data = audio_file.readframes(frames_to_read)
                     if not frame_data:
                         peaks.append(0)
-                    elif audioop is not None:
-                        peaks.append(audioop.max(frame_data, 2))
                     else:
                         maximum = 0
                         for byte_index in range(0, len(frame_data) - 1, 2):
@@ -5259,7 +5253,7 @@ class Tap(ControlSurface):
             if maximum_peak > 0:
                 return [max(0, min(127, int(round(float(value) * 127.0 / maximum_peak)))) for value in peaks]
             return [0 for _ in peaks]
-        except (EOFError, OSError, TypeError, ValueError, wave.Error,
+        except (EOFError, OSError, TypeError, ValueError,
                 subprocess.SubprocessError) as error:
             self._debug_log('Waveform decode failed for {}: {}'.format(file_path, str(error)))
             return []
@@ -7423,7 +7417,7 @@ class Tap(ControlSurface):
         self._update_tempo()
         self._update_metronome()
         self._send_re_enable_automation_enabled()
-        self._update_mixer_and_tracks()
+        self._update_mixer_and_tracks(force_metadata=True)
         self._send_scene_names()
         self._sync_group_fold_state_listeners()
         self._send_selected_track_state()
@@ -12702,7 +12696,7 @@ class Tap(ControlSurface):
     def _send_track_input_states(self, tracks=None):
         self._send_sys_ex_message(",".join(self._track_input_state_codes(tracks)), 0x0C)
 
-    def _update_mixer_and_tracks(self):
+    def _update_mixer_and_tracks(self, force_metadata=False):
         tracks = list(self.song().tracks)
         return_tracks = list(self.song().return_tracks)
         master_track = self.song().master_track
@@ -12743,7 +12737,9 @@ class Tap(ControlSurface):
             self._last_meter_activity_times.clear()
             self._track_list_signature = track_signature
 
-            # 2. Build track names, types, colors and send via SysEx
+        if tracks_changed or force_metadata:
+            # A project snapshot must replay session metadata even if the
+            # first send raced the app's MIDI route verification.
             track_names = []
             track_colors = []
             

@@ -11,6 +11,7 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parent
 RUNTIME_FILES = (
     "tap_runtime.py",
+    "tap_wave.py",
     "device_banks.py",
     "tap_protocol.py",
     "automation.py",
@@ -55,6 +56,7 @@ class RemoteScriptPackagingTests(unittest.TestCase):
         self.assertIn(("device_banks", 1), imports)
         self.assertIn("TapDeviceComponent", imports[("device_banks", 1)])
         self.assertIn(("tap_runtime", 1), imports)
+        self.assertEqual(imports.get(("tap_wave", 1)), {"PCM16MonoWaveReader"})
         self.assertTrue({
             "TapScheduledCall",
             "TapPerformanceDiagnostics",

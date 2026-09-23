@@ -14,6 +14,7 @@ target_dir = Path.home() / "Music" / "Ableton" / "User Library" / "Remote Script
 # briefly exposes an __init__.py whose imports cannot yet be resolved.
 runtime_files = (
     "tap_runtime.py",
+    "tap_wave.py",
     "device_banks.py",
     "tap_protocol.py",
     "automation.py",

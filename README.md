@@ -26,6 +26,7 @@ Ableton/
     └── Remote Scripts/
         └── Tap/
             ├── tap_runtime.py
+            ├── tap_wave.py
             ├── device_banks.py
             ├── tap_protocol.py
             ├── automation.py
