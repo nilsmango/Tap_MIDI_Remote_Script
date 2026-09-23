@@ -51,7 +51,11 @@ import struct
 import subprocess
 import tempfile
 from urllib.parse import unquote, urlparse
-from .tap_wave import PCM16MonoWaveReader
+from .tap_wave import PCM16MonoWaveReader, pcm16_peak
+try:
+    import audioop
+except ImportError:
+    audioop = None
 from itertools import zip_longest
 import time
 from types import MappingProxyType
@@ -5052,16 +5056,21 @@ class Tap(ControlSurface):
 
     def _request_simpler_waveform(self):
         sample = self._simpler_sample
+        generation = self._simpler_waveform_generation
         if not liveobj_valid(sample):
+            self._send_simpler_waveform_unavailable(generation)
             return
         try:
             file_path = str(sample.file_path)
         except Exception:
             file_path = ''
         if not file_path or not os.path.isfile(file_path):
+            # Some Live/sample types expose no readable file. Tell the app
+            # promptly so it uses its slow unavailable retry instead of
+            # requesting the same impossible waveform every 1.25 seconds.
+            self._send_simpler_waveform_unavailable(generation)
             return
 
-        generation = self._simpler_waveform_generation
         source_signature = self._simpler_waveform_source_signature(file_path)
         cached = self._simpler_waveform_cache.get(file_path)
         if cached:
@@ -5241,14 +5250,7 @@ class Tap(ControlSurface):
                     end_frame = int(round(float(point_index + 1) * frame_count / point_count))
                     frames_to_read = max(1, end_frame - audio_file.tell())
                     frame_data = audio_file.readframes(frames_to_read)
-                    if not frame_data:
-                        peaks.append(0)
-                    else:
-                        maximum = 0
-                        for byte_index in range(0, len(frame_data) - 1, 2):
-                            value = int.from_bytes(frame_data[byte_index:byte_index + 2], 'little', signed=True)
-                            maximum = max(maximum, abs(value))
-                        peaks.append(maximum)
+                    peaks.append(pcm16_peak(frame_data, audioop))
             maximum_peak = max(peaks) if peaks else 0
             if maximum_peak > 0:
                 return [max(0, min(127, int(round(float(value) * 127.0 / maximum_peak)))) for value in peaks]

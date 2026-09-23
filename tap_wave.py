@@ -1,6 +1,23 @@
-"""Read the exact PCM format requested from afconvert without audioop."""
+"""Read the exact PCM format requested from afconvert without wave."""
 
 import struct
+import sys
+from array import array
+
+
+def pcm16_peak(frame_data, audioop_module=None):
+    """Use Live's fast path when present; otherwise scan the same PCM samples."""
+    if len(frame_data) % 2:
+        raise ValueError('Incomplete 16-bit PCM sample')
+    if not frame_data:
+        return 0
+    if audioop_module is not None:
+        return audioop_module.max(frame_data, 2)
+    samples = array('h')
+    samples.frombytes(frame_data)
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    return max(map(abs, samples))
 
 
 class PCM16MonoWaveReader:

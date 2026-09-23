@@ -3,14 +3,16 @@ import base64
 import math
 import pathlib
 import re
+import shutil
 import struct
 import tempfile
 import time
 import unittest
+import wave
 from collections import namedtuple
 from types import MappingProxyType
 
-from tap_wave import PCM16MonoWaveReader
+from tap_wave import PCM16MonoWaveReader, pcm16_peak
 
 
 SOURCE = pathlib.Path(__file__).with_name("Tap.py")
@@ -7022,7 +7024,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(harness.sent, first_send + first_send)
         self.assertIn((0x02, "1 MIDI"), first_send)
 
-    def test_pcm_wave_reader_has_no_audioop_dependency(self):
+    def test_pcm_wave_reader_does_not_require_wave_module(self):
         imports = [
             alias.name
             for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
@@ -7030,7 +7032,6 @@ class TransportTests(unittest.TestCase):
             for alias in node.names
         ]
         self.assertNotIn("wave", imports)
-        self.assertNotIn("audioop", imports)
 
         samples = struct.pack("<4h", -32768, -12, 0, 32767)
         fmt = struct.pack("<HHIIHH", 1, 1, 4000, 8000, 2, 16)
@@ -7045,6 +7046,60 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(reader.tell(), 2)
                 self.assertEqual(reader.readframes(9), samples[4:])
                 self.assertEqual(reader.readframes(1), b"")
+
+    def test_pcm_peak_matches_audioop_when_available(self):
+        samples = struct.pack("<6h", -32768, -12, 0, 14, 32767, -1024)
+        self.assertEqual(pcm16_peak(samples), 32768)
+        self.assertEqual(pcm16_peak(b""), 0)
+        with self.assertRaises(ValueError):
+            pcm16_peak(b"\x01")
+        try:
+            import audioop
+        except ImportError:
+            return
+        self.assertEqual(pcm16_peak(samples, audioop), pcm16_peak(samples))
+        self.assertEqual(pcm16_peak(b"", audioop), 0)
+
+    def test_missing_simpler_file_reports_unavailable_without_starting_worker(self):
+        class Harness:
+            _request_simpler_waveform = extracted_method("_request_simpler_waveform")
+            _send_simpler_waveform_unavailable = extracted_method("_send_simpler_waveform_unavailable")
+
+            def __init__(self):
+                self._simpler_sample = None
+                self._simpler_waveform_generation = 5
+                self.sent = []
+
+            def _send_binary_sys_ex_message(self, payload, manufacturer_id):
+                self.sent.append((manufacturer_id, payload))
+
+        harness = Harness()
+        harness._request_simpler_waveform()
+        self.assertEqual(harness.sent, [(0x41, (0x02, 5, 0x02))])
+
+        harness._simpler_sample = type("Sample", (), {"file_path": ""})()
+        harness._simpler_waveform_generation = 6
+        harness._request_simpler_waveform()
+        self.assertEqual(harness.sent[-1], (0x41, (0x02, 6, 0x02)))
+
+    @unittest.skipUnless(shutil.which("afconvert"), "afconvert is available on macOS")
+    def test_reader_matches_wave_for_actual_afconvert_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = str(pathlib.Path(directory) / "source.wav")
+            converted = str(pathlib.Path(directory) / "converted.wav")
+            with wave.open(source, "wb") as audio_file:
+                audio_file.setnchannels(2)
+                audio_file.setsampwidth(2)
+                audio_file.setframerate(44100)
+                audio_file.writeframes(struct.pack("<8h", -32768, 32767, 1000, -1000, 0, 0, 700, 700))
+            import subprocess
+            subprocess.run(
+                [shutil.which("afconvert"), "-f", "WAVE", "-d", "LEI16@4000", "-c", "1", source, converted],
+                check=True, capture_output=True,
+            )
+            with PCM16MonoWaveReader(converted) as reader, wave.open(converted, "rb") as standard:
+                self.assertEqual(reader.getnframes(), standard.getnframes())
+                self.assertEqual(reader.readframes(reader.getnframes()), standard.readframes(standard.getnframes()))
 
     def test_pcm_wave_reader_rejects_other_formats_and_truncation(self):
         with tempfile.NamedTemporaryFile() as audio_file:
