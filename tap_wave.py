@@ -1,8 +1,6 @@
 """Read the exact PCM format requested from afconvert without wave."""
 
 import struct
-import sys
-from array import array
 
 
 def pcm16_peak(frame_data, audioop_module=None):
@@ -13,11 +11,7 @@ def pcm16_peak(frame_data, audioop_module=None):
         return 0
     if audioop_module is not None:
         return audioop_module.max(frame_data, 2)
-    samples = array('h')
-    samples.frombytes(frame_data)
-    if sys.byteorder != 'little':
-        samples.byteswap()
-    return max(map(abs, samples))
+    return max(abs(sample[0]) for sample in struct.iter_unpack('<h', frame_data))
 
 
 class PCM16MonoWaveReader:
