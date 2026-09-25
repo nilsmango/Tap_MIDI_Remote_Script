@@ -1,6 +1,8 @@
-"""Read the exact PCM format requested from afconvert without wave."""
+"""Helpers for decoding PCM waveforms from Live audio files."""
 
 import struct
+import time
+import wave
 
 
 def pcm16_peak(frame_data, audioop_module=None):
@@ -71,3 +73,93 @@ class PCM16MonoWaveReader:
 
     def __exit__(self, *_):
         self._file.close()
+
+
+def _pcm_block_peak(frame_data, sample_width):
+    """Return the largest absolute PCM sample in one complete frame block."""
+    if len(frame_data) % sample_width:
+        raise ValueError('Incomplete PCM sample')
+    if sample_width == 1:
+        return max(
+            (abs(sample[0] - 128) for sample in struct.iter_unpack('B', frame_data)),
+            default=0,
+        )
+    if sample_width == 2:
+        samples = struct.iter_unpack('<h', frame_data)
+    elif sample_width == 3:
+        peak = 0
+        for offset in range(0, len(frame_data), 3):
+            sample = (
+                frame_data[offset] |
+                (frame_data[offset + 1] << 8) |
+                (frame_data[offset + 2] << 16)
+            )
+            if sample & 0x800000:
+                sample -= 0x1000000
+            peak = max(peak, abs(sample))
+        return peak
+    elif sample_width == 4:
+        samples = struct.iter_unpack('<i', frame_data)
+    else:
+        raise ValueError('Unsupported PCM sample width')
+    return max((abs(sample[0]) for sample in samples), default=0)
+
+
+def decode_pcm_waveform(path, cancelled=None):
+    """Best-effort decode of an uncompressed PCM WAV into at most 512 peaks.
+
+    Returns an empty list for compressed, unsupported, malformed, or unreadable
+    files so callers can safely use this only as a fallback decoder.
+    """
+    cancelled = cancelled or (lambda: False)
+    try:
+        if cancelled():
+            return []
+        with wave.open(path, 'rb') as audio_file:
+            channels = audio_file.getnchannels()
+            sample_width = audio_file.getsampwidth()
+            frame_count = audio_file.getnframes()
+            if (
+                channels < 1 or
+                sample_width not in (1, 2, 3, 4) or
+                audio_file.getcomptype() != 'NONE' or
+                frame_count <= 0
+            ):
+                return []
+
+            point_count = min(512, frame_count)
+            peaks = []
+            frames_read = 0
+            chunks_since_yield = 0
+            bytes_per_frame = channels * sample_width
+            for point_index in range(point_count):
+                end_frame = ((point_index + 1) * frame_count) // point_count
+                remaining = end_frame - frames_read
+                point_peak = 0
+                while remaining > 0:
+                    if cancelled():
+                        return []
+                    frames_per_chunk_limit = max(1, 65536 // bytes_per_frame)
+                    chunk_frames = min(8192, frames_per_chunk_limit, remaining)
+                    frame_data = audio_file.readframes(chunk_frames)
+                    expected_length = chunk_frames * bytes_per_frame
+                    if len(frame_data) != expected_length:
+                        raise EOFError('Truncated PCM WAVE data')
+                    point_peak = max(point_peak, _pcm_block_peak(frame_data, sample_width))
+                    frames_read += chunk_frames
+                    remaining -= chunk_frames
+                    chunks_since_yield += 1
+                    if chunks_since_yield >= 16:
+                        time.sleep(0.001)
+                        chunks_since_yield = 0
+                peaks.append(point_peak)
+
+            maximum_peak = max(peaks) if peaks else 0
+            if maximum_peak > 0:
+                return [
+                    max(0, min(127, int(round(float(value) * 127.0 / maximum_peak))))
+                    for value in peaks
+                ]
+            return [0 for _ in peaks]
+    except Exception:
+        return []

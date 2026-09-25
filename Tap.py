@@ -51,7 +51,7 @@ import struct
 import subprocess
 import tempfile
 from urllib.parse import unquote, urlparse
-from .tap_wave import PCM16MonoWaveReader, pcm16_peak
+from .tap_wave import PCM16MonoWaveReader, decode_pcm_waveform, pcm16_peak
 try:
     import audioop
 except ImportError:
@@ -5215,8 +5215,24 @@ class Tap(ControlSurface):
             self._debug_log('Skipping unsupported Simpler waveform source: {}'.format(file_path))
             return []
 
-        temp_directory = tempfile.mkdtemp(prefix=temp_prefix)
-        converted_path = os.path.join(temp_directory, 'waveform.wav')
+        temp_directory = None
+        try:
+            temp_directory = tempfile.mkdtemp(prefix=temp_prefix)
+            converted_path = os.path.join(temp_directory, 'waveform.wav')
+        except Exception as error:
+            self._debug_log('Waveform temporary directory setup failed for {}: {}'.format(file_path, str(error)))
+            if temp_directory:
+                shutil.rmtree(temp_directory, ignore_errors=True)
+            try:
+                return decode_pcm_waveform(file_path, cancelled=cancelled)
+            except Exception as fallback_error:
+                self._debug_log(
+                    'Pure-Python waveform fallback failed for {}: {}'.format(
+                        file_path,
+                        str(fallback_error),
+                    )
+                )
+                return []
         peaks = []
         try:
             process = subprocess.Popen(
@@ -5260,9 +5276,25 @@ class Tap(ControlSurface):
         except (EOFError, OSError, TypeError, ValueError,
                 subprocess.SubprocessError) as error:
             self._debug_log('Waveform decode failed for {}: {}'.format(file_path, str(error)))
+            try:
+                if not cancelled():
+                    fallback_peaks = decode_pcm_waveform(
+                        file_path,
+                        cancelled=cancelled,
+                    )
+                    if fallback_peaks:
+                        return fallback_peaks
+            except Exception as fallback_error:
+                self._debug_log(
+                    'Pure-Python waveform fallback failed for {}: {}'.format(
+                        file_path,
+                        str(fallback_error),
+                    )
+                )
             return []
         finally:
-            shutil.rmtree(temp_directory, ignore_errors=True)
+            if temp_directory:
+                shutil.rmtree(temp_directory, ignore_errors=True)
 
     def _simpler_waveform_job_is_cancelled(self, generation, file_path):
         if generation != self._simpler_waveform_generation:
@@ -26885,9 +26917,12 @@ class Tap(ControlSurface):
                 candidates.append(path_match.group(1))
 
         for candidate in candidates:
-            candidate = os.path.normpath(candidate)
-            if os.path.isfile(candidate):
-                return candidate
+            try:
+                candidate = os.path.normpath(candidate)
+                if os.path.isfile(candidate):
+                    return candidate
+            except Exception:
+                return ''
         return ''
 
     def _browser_preset_has_preview(self, item):
@@ -26896,20 +26931,23 @@ class Tap(ControlSurface):
         if not preset_path:
             return False
 
-        direct_preview = preset_path + '.ogg'
-        if os.path.isfile(direct_preview):
-            return True
-
-        parent = os.path.dirname(preset_path)
-        for _ in range(16):
-            relative_path = os.path.relpath(preset_path, parent)
-            preview_path = os.path.join(parent, 'Ableton Folder Info', 'Previews', relative_path + '.ogg')
-            if os.path.isfile(preview_path):
+        try:
+            direct_preview = preset_path + '.ogg'
+            if os.path.isfile(direct_preview):
                 return True
-            next_parent = os.path.dirname(parent)
-            if next_parent == parent:
-                break
-            parent = next_parent
+
+            parent = os.path.dirname(preset_path)
+            for _ in range(16):
+                relative_path = os.path.relpath(preset_path, parent)
+                preview_path = os.path.join(parent, 'Ableton Folder Info', 'Previews', relative_path + '.ogg')
+                if os.path.isfile(preview_path):
+                    return True
+                next_parent = os.path.dirname(parent)
+                if next_parent == parent:
+                    break
+                parent = next_parent
+        except Exception:
+            return False
         return False
 
     def _browser_item_can_preview(self, item, path=None):

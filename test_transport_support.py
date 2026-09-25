@@ -12,7 +12,7 @@ import wave
 from collections import namedtuple
 from types import MappingProxyType
 
-from tap_wave import PCM16MonoWaveReader, pcm16_peak
+from tap_wave import PCM16MonoWaveReader, decode_pcm_waveform, pcm16_peak
 
 
 SOURCE = pathlib.Path(__file__).with_name("Tap.py")
@@ -7147,6 +7147,33 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(reader.tell(), 2)
                 self.assertEqual(reader.readframes(9), samples[4:])
                 self.assertEqual(reader.readframes(1), b"")
+
+    def test_pcm_waveform_fallback_decodes_common_pcm_widths_and_fails_closed(self):
+        samples_by_width = {
+            1: bytes((128, 128, 255, 0)),
+            2: struct.pack("<4h", 0, 0, 1000, -2000),
+            3: b"".join(value.to_bytes(3, "little", signed=True)
+                         for value in (0, 0, 100000, -200000)),
+            4: struct.pack("<4i", 0, 0, 100000, -200000),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            for sample_width, samples in samples_by_width.items():
+                with self.subTest(sample_width=sample_width):
+                    path = pathlib.Path(directory) / "source-{}.wav".format(sample_width)
+                    with wave.open(str(path), "wb") as audio_file:
+                        audio_file.setnchannels(2)
+                        audio_file.setsampwidth(sample_width)
+                        audio_file.setframerate(48000)
+                        audio_file.writeframes(samples)
+                    self.assertEqual(decode_pcm_waveform(str(path)), [0, 127])
+                    self.assertEqual(
+                        decode_pcm_waveform(str(path), cancelled=lambda: True),
+                        [],
+                    )
+
+            malformed_path = pathlib.Path(directory) / "malformed.wav"
+            malformed_path.write_bytes(b"not a WAVE file")
+            self.assertEqual(decode_pcm_waveform(str(malformed_path)), [])
 
     def test_pcm_peak_matches_audioop_when_available(self):
         samples = struct.pack("<6h", -32768, -12, 0, 14, 32767, -1024)

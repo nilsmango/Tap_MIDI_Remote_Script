@@ -56,7 +56,10 @@ class RemoteScriptPackagingTests(unittest.TestCase):
         self.assertIn(("device_banks", 1), imports)
         self.assertIn("TapDeviceComponent", imports[("device_banks", 1)])
         self.assertIn(("tap_runtime", 1), imports)
-        self.assertEqual(imports.get(("tap_wave", 1)), {"PCM16MonoWaveReader", "pcm16_peak"})
+        self.assertEqual(
+            imports.get(("tap_wave", 1)),
+            {"PCM16MonoWaveReader", "decode_pcm_waveform", "pcm16_peak"},
+        )
         self.assertTrue({
             "TapScheduledCall",
             "TapPerformanceDiagnostics",

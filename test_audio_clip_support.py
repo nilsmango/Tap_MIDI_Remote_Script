@@ -3,13 +3,24 @@ import math
 import os
 import pathlib
 import re
+import shutil
+import subprocess
 import tempfile
 import struct
 import threading
 import time
 import types
 import unittest
+import wave
 from urllib.parse import unquote, urlparse
+from unittest.mock import patch
+
+from tap_wave import PCM16MonoWaveReader, decode_pcm_waveform, pcm16_peak
+
+try:
+    import audioop
+except ImportError:
+    audioop = None
 
 
 SOURCE = pathlib.Path(__file__).with_name("Tap.py")
@@ -25,6 +36,7 @@ METHOD_NAMES = {
     "_simpler_waveform_source_signature",
     "_simpler_waveform_from_asd",
     "_simpler_audio_file_has_supported_header",
+    "_decode_audio_waveform",
     "_send_simpler_waveform_clear",
     "_send_simpler_waveform",
     "_send_simpler_waveform_unavailable",
@@ -49,6 +61,7 @@ METHOD_NAMES = {
     "_refresh_audio_conversion",
     "_handle_audio_clip_command",
     "_browser_item_file_path",
+    "_browser_preset_has_preview",
     "_browser_items_for_category",
     "_browser_search_roots",
     "_load_browser_item_into_audio_clip",
@@ -121,11 +134,18 @@ def extracted_methods():
         "math": math,
         "os": os,
         "re": re,
+        "shutil": shutil,
         "struct": struct,
+        "subprocess": subprocess,
+        "tempfile": tempfile,
         "threading": threading,
         "time": time,
         "unquote": unquote,
         "urlparse": urlparse,
+        "PCM16MonoWaveReader": PCM16MonoWaveReader,
+        "decode_pcm_waveform": decode_pcm_waveform,
+        "pcm16_peak": pcm16_peak,
+        "audioop": audioop,
     }
     exec(compile(module, str(SOURCE), "exec"), namespace)
     return {name: namespace[name] for name in METHOD_NAMES}
@@ -566,6 +586,45 @@ class AudioClipSupportTests(unittest.TestCase):
         self.assertFalse(
             self.harness._simpler_audio_file_has_supported_header(missing_path)
         )
+
+    def test_waveform_decoder_falls_back_when_tempdir_or_afconvert_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file_path = str(pathlib.Path(directory) / "source.wav")
+            with wave.open(file_path, "wb") as audio_file:
+                audio_file.setnchannels(2)
+                audio_file.setsampwidth(2)
+                audio_file.setframerate(48000)
+                audio_file.writeframes(struct.pack("<4h", 0, 0, 1000, -2000))
+
+            with patch.object(tempfile, "mkdtemp", side_effect=OSError("sandboxed")):
+                self.assertEqual(
+                    self.harness._decode_audio_waveform(file_path, "tap-test-"),
+                    [0, 127],
+                )
+
+            with patch.object(subprocess, "Popen", side_effect=FileNotFoundError("afconvert")):
+                self.assertEqual(
+                    self.harness._decode_audio_waveform(file_path, "tap-test-"),
+                    [0, 127],
+                )
+
+    def test_browser_path_helpers_fail_closed_when_os_path_calls_raise(self):
+        item = types.SimpleNamespace(uri="/tmp/sample.wav")
+        for path_operation in ("normpath", "isfile"):
+            with self.subTest(path_operation=path_operation):
+                with patch.object(os.path, path_operation, side_effect=OSError("unavailable")):
+                    self.assertEqual(self.harness._browser_item_file_path(item), "")
+
+        self.harness._browser_item_file_path = lambda _item: "/tmp/preset.adv"
+        for path_operation in ("isfile", "dirname", "relpath", "join"):
+            with self.subTest(preview_path_operation=path_operation):
+                if path_operation == "isfile":
+                    with patch.object(os.path, path_operation, side_effect=OSError("unavailable")):
+                        self.assertFalse(self.harness._browser_preset_has_preview(item))
+                else:
+                    with patch.object(os.path, "isfile", return_value=False):
+                        with patch.object(os.path, path_operation, side_effect=OSError("unavailable")):
+                            self.assertFalse(self.harness._browser_preset_has_preview(item))
 
     def test_simpler_waveform_protocol_has_explicit_statuses(self):
         self.harness._simpler_waveform_generation = 7
