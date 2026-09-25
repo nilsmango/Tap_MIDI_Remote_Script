@@ -5224,7 +5224,11 @@ class Tap(ControlSurface):
             if temp_directory:
                 shutil.rmtree(temp_directory, ignore_errors=True)
             try:
-                return decode_pcm_waveform(file_path, cancelled=cancelled)
+                return decode_pcm_waveform(
+                    file_path,
+                    cancelled=cancelled,
+                    audioop_module=audioop,
+                )
             except Exception as fallback_error:
                 self._debug_log(
                     'Pure-Python waveform fallback failed for {}: {}'.format(
@@ -5281,6 +5285,7 @@ class Tap(ControlSurface):
                     fallback_peaks = decode_pcm_waveform(
                         file_path,
                         cancelled=cancelled,
+                        audioop_module=audioop,
                     )
                     if fallback_peaks:
                         return fallback_peaks

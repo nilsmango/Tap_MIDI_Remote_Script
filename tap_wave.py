@@ -75,10 +75,21 @@ class PCM16MonoWaveReader:
         self._file.close()
 
 
-def _pcm_block_peak(frame_data, sample_width):
+def _pcm_block_peak(frame_data, sample_width, audioop_module=None):
     """Return the largest absolute PCM sample in one complete frame block."""
     if len(frame_data) % sample_width:
         raise ValueError('Incomplete PCM sample')
+    if not frame_data:
+        return 0
+    if audioop_module is not None:
+        try:
+            if sample_width == 1:
+                # WAVE 8-bit PCM is unsigned; audioop treats 8-bit samples as signed.
+                frame_data = audioop_module.bias(frame_data, 1, -128)
+            return audioop_module.max(frame_data, sample_width)
+        except Exception:
+            # Keep the fallback usable on alternate runtimes or audioop builds.
+            pass
     if sample_width == 1:
         return max(
             (abs(sample[0] - 128) for sample in struct.iter_unpack('B', frame_data)),
@@ -105,11 +116,13 @@ def _pcm_block_peak(frame_data, sample_width):
     return max((abs(sample[0]) for sample in samples), default=0)
 
 
-def decode_pcm_waveform(path, cancelled=None):
+def decode_pcm_waveform(path, cancelled=None, audioop_module=None):
     """Best-effort decode of an uncompressed PCM WAV into at most 512 peaks.
 
+    Reads each output bin sequentially and exactly. When available, audioop's C
+    implementation accelerates peak scans; struct keeps this portable without it.
     Returns an empty list for compressed, unsupported, malformed, or unreadable
-    files so callers can safely use this only as a fallback decoder.
+    files.
     """
     cancelled = cancelled or (lambda: False)
     try:
@@ -129,9 +142,10 @@ def decode_pcm_waveform(path, cancelled=None):
 
             point_count = min(512, frame_count)
             peaks = []
-            frames_read = 0
-            chunks_since_yield = 0
             bytes_per_frame = channels * sample_width
+            frames_read = 0
+            bytes_since_yield = 0
+
             for point_index in range(point_count):
                 end_frame = ((point_index + 1) * frame_count) // point_count
                 remaining = end_frame - frames_read
@@ -142,16 +156,18 @@ def decode_pcm_waveform(path, cancelled=None):
                     frames_per_chunk_limit = max(1, 65536 // bytes_per_frame)
                     chunk_frames = min(8192, frames_per_chunk_limit, remaining)
                     frame_data = audio_file.readframes(chunk_frames)
-                    expected_length = chunk_frames * bytes_per_frame
-                    if len(frame_data) != expected_length:
+                    if len(frame_data) != chunk_frames * bytes_per_frame:
                         raise EOFError('Truncated PCM WAVE data')
-                    point_peak = max(point_peak, _pcm_block_peak(frame_data, sample_width))
+                    point_peak = max(
+                        point_peak,
+                        _pcm_block_peak(frame_data, sample_width, audioop_module),
+                    )
                     frames_read += chunk_frames
                     remaining -= chunk_frames
-                    chunks_since_yield += 1
-                    if chunks_since_yield >= 16:
+                    bytes_since_yield += len(frame_data)
+                    if bytes_since_yield >= 1024 * 1024:
                         time.sleep(0.001)
-                        chunks_since_yield = 0
+                        bytes_since_yield = 0
                 peaks.append(point_peak)
 
             maximum_peak = max(peaks) if peaks else 0

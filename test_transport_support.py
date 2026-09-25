@@ -7149,6 +7149,10 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(reader.readframes(1), b"")
 
     def test_pcm_waveform_fallback_decodes_common_pcm_widths_and_fails_closed(self):
+        try:
+            import audioop as audioop_module
+        except ImportError:
+            audioop_module = None
         samples_by_width = {
             1: bytes((128, 128, 255, 0)),
             2: struct.pack("<4h", 0, 0, 1000, -2000),
@@ -7166,10 +7170,30 @@ class TransportTests(unittest.TestCase):
                         audio_file.setframerate(48000)
                         audio_file.writeframes(samples)
                     self.assertEqual(decode_pcm_waveform(str(path)), [0, 127])
+                    if audioop_module is not None:
+                        self.assertEqual(
+                            decode_pcm_waveform(
+                                str(path),
+                                audioop_module=audioop_module,
+                            ),
+                            [0, 127],
+                        )
                     self.assertEqual(
                         decode_pcm_waveform(str(path), cancelled=lambda: True),
                         [],
                     )
+
+            impulse_path = pathlib.Path(directory) / "initial-impulse.wav"
+            impulse = [0] * 48000
+            impulse[0] = 32767
+            with wave.open(str(impulse_path), "wb") as audio_file:
+                audio_file.setnchannels(1)
+                audio_file.setsampwidth(2)
+                audio_file.setframerate(48000)
+                audio_file.writeframes(struct.pack("<48000h", *impulse))
+            impulse_peaks = decode_pcm_waveform(str(impulse_path))
+            self.assertEqual(len(impulse_peaks), 512)
+            self.assertEqual(impulse_peaks[0], 127)
 
             malformed_path = pathlib.Path(directory) / "malformed.wav"
             malformed_path.write_bytes(b"not a WAVE file")
