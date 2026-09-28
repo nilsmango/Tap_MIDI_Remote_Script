@@ -7134,6 +7134,18 @@ class TransportTests(unittest.TestCase):
         ]
         self.assertNotIn("wave", imports)
 
+        helper_tree = ast.parse(
+            SOURCE.with_name("tap_wave.py").read_text(encoding="utf-8")
+        )
+        helper_imports = {
+            alias.name
+            for node in helper_tree.body
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        }
+        self.assertNotIn("wave", helper_imports)
+        self.assertNotIn("audioop", helper_imports)
+
         samples = struct.pack("<4h", -32768, -12, 0, 32767)
         fmt = struct.pack("<HHIIHH", 1, 1, 4000, 8000, 2, 16)
         body = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
@@ -7198,6 +7210,23 @@ class TransportTests(unittest.TestCase):
             malformed_path = pathlib.Path(directory) / "malformed.wav"
             malformed_path.write_bytes(b"not a WAVE file")
             self.assertEqual(decode_pcm_waveform(str(malformed_path)), [])
+
+    def test_pcm_waveform_fallback_decodes_extensible_pcm(self):
+        samples = struct.pack("<4h", 0, 0, 1000, -2000)
+        pcm_subformat = bytes((
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+            0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+        ))
+        fmt = struct.pack(
+            "<HHIIHHHHI",
+            0xFFFE, 2, 48000, 192000, 4, 16, 22, 16, 3,
+        ) + pcm_subformat
+        body = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
+        body += b"data" + struct.pack("<I", len(samples)) + samples
+        with tempfile.NamedTemporaryFile(suffix=".wav") as audio_file:
+            audio_file.write(b"RIFF" + struct.pack("<I", len(body)) + body)
+            audio_file.flush()
+            self.assertEqual(decode_pcm_waveform(audio_file.name), [0, 127])
 
     def test_pcm_peak_matches_audioop_when_available(self):
         samples = struct.pack("<6h", -32768, -12, 0, 14, 32767, -1024)

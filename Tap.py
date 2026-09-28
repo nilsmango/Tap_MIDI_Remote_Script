@@ -49,6 +49,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from urllib.parse import unquote, urlparse
 from .tap_wave import PCM16MonoWaveReader, decode_pcm_waveform, pcm16_peak
@@ -5214,6 +5215,15 @@ class Tap(ControlSurface):
         if not self._simpler_audio_file_has_supported_header(file_path):
             self._debug_log('Skipping unsupported Simpler waveform source: {}'.format(file_path))
             return []
+
+        # afconvert is macOS-only. Other platforms decode supported PCM WAVE
+        # directly, without starting a process that cannot exist there.
+        if sys.platform != 'darwin':
+            return decode_pcm_waveform(
+                file_path,
+                cancelled=cancelled,
+                audioop_module=audioop,
+            )
 
         temp_directory = None
         try:

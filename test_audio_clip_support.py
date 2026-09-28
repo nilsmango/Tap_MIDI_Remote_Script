@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import struct
+import sys
 import threading
 import time
 import types
@@ -137,6 +138,7 @@ def extracted_methods():
         "shutil": shutil,
         "struct": struct,
         "subprocess": subprocess,
+        "sys": sys,
         "tempfile": tempfile,
         "threading": threading,
         "time": time,
@@ -607,6 +609,29 @@ class AudioClipSupportTests(unittest.TestCase):
                     self.harness._decode_audio_waveform(file_path, "tap-test-"),
                     [0, 127],
                 )
+
+    def test_waveform_decoder_uses_portable_pcm_path_on_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file_path = str(pathlib.Path(directory) / "source.wav")
+            with wave.open(file_path, "wb") as audio_file:
+                audio_file.setnchannels(2)
+                audio_file.setsampwidth(2)
+                audio_file.setframerate(48000)
+                audio_file.writeframes(struct.pack("<4h", 0, 0, 1000, -2000))
+
+            with patch.object(sys, "platform", "win32"):
+                with patch.object(
+                    tempfile, "mkdtemp",
+                    side_effect=AssertionError("Windows path must not create a macOS temp job"),
+                ):
+                    with patch.object(
+                        subprocess, "Popen",
+                        side_effect=AssertionError("Windows path must not start afconvert"),
+                    ):
+                        self.assertEqual(
+                            self.harness._decode_audio_waveform(file_path, "tap-win-"),
+                            [0, 127],
+                        )
 
     def test_browser_path_helpers_fail_closed_when_os_path_calls_raise(self):
         item = types.SimpleNamespace(uri="/tmp/sample.wav")

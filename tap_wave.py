@@ -1,83 +1,167 @@
-"""Helpers for decoding PCM waveforms from Live audio files."""
+"""Portable RIFF/PCM waveform readers for Ableton Live Remote Scripts."""
 
 import struct
 import time
-import wave
+
+
+_PCM_SUBFORMAT_GUID = bytes((
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+))
 
 
 def pcm16_peak(frame_data, audioop_module=None):
-    """Use Live's fast path when present; otherwise scan the same PCM samples."""
+    """Return a PCM16 peak, using audioop only as an optional fast path."""
     if len(frame_data) % 2:
         raise ValueError('Incomplete 16-bit PCM sample')
     if not frame_data:
         return 0
     if audioop_module is not None:
-        return audioop_module.max(frame_data, 2)
+        try:
+            return audioop_module.max(frame_data, 2)
+        except Exception:
+            pass
     return max(abs(sample[0]) for sample in struct.iter_unpack('<h', frame_data))
 
 
-class PCM16MonoWaveReader:
+class PCMWaveReader:
+    """Read uncompressed little-endian PCM WAVE without importing wave.py."""
+
     def __init__(self, path):
         self._file = open(path, 'rb')
         self._frames_read = 0
+        self._channels = 0
+        self._sample_width = 0
+        self._block_alignment = 0
+        self._frame_count = 0
         try:
             header = self._file.read(12)
-            if len(header) != 12 or header[:4] != b'RIFF' or header[8:] != b'WAVE':
+            if (len(header) != 12 or header[:4] != b'RIFF'
+                    or header[8:12] != b'WAVE'):
                 raise ValueError('Not a RIFF WAVE file')
+            riff_size = struct.unpack('<I', header[4:8])[0]
+            if riff_size < 4:
+                raise ValueError('Invalid RIFF size')
 
-            format_found = False
-            while True:
+            self._file.seek(0, 2)
+            file_size = self._file.tell()
+            riff_end = 8 + riff_size
+            scan_end = min(riff_end, file_size)
+            self._file.seek(12)
+
+            format_info = None
+            data_offset = None
+            data_size = None
+            while self._file.tell() + 8 <= scan_end:
                 chunk_header = self._file.read(8)
                 if len(chunk_header) != 8:
-                    raise ValueError('Missing WAVE data chunk')
+                    break
                 chunk_id, chunk_size = struct.unpack('<4sI', chunk_header)
+                chunk_start = self._file.tell()
+                chunk_end = chunk_start + chunk_size + (chunk_size & 1)
+                if chunk_end > riff_end:
+                    raise ValueError('WAVE chunk exceeds RIFF boundary')
+
                 if chunk_id == b'fmt ':
-                    format_data = self._file.read(chunk_size)
-                    if len(format_data) != chunk_size or chunk_size < 16:
+                    if chunk_size < 16:
                         raise ValueError('Invalid WAVE format chunk')
-                    encoding, channels, rate, _, alignment, bits = struct.unpack(
+                    format_data = self._file.read(min(chunk_size, 40))
+                    if len(format_data) < 16:
+                        raise ValueError('Truncated WAVE format chunk')
+                    format_code, channels, rate, _, block_alignment, bits = struct.unpack(
                         '<HHIIHH', format_data[:16]
                     )
-                    if (encoding, channels, alignment, bits) != (1, 1, 2, 16) or rate == 0:
-                        raise ValueError('Expected 16-bit mono PCM WAVE')
-                    format_found = True
-                elif chunk_id == b'data':
-                    if not format_found or chunk_size % 2:
-                        raise ValueError('Invalid 16-bit PCM data chunk')
-                    self._frame_count = chunk_size // 2
+                    if format_code == 0xFFFE:
+                        if chunk_size < 40 or len(format_data) < 40:
+                            raise ValueError('Incomplete extensible WAVE format')
+                        extension_size = struct.unpack('<H', format_data[16:18])[0]
+                        valid_bits = struct.unpack('<H', format_data[18:20])[0]
+                        subformat = format_data[24:40]
+                        if (extension_size < 22
+                                or 18 + extension_size > chunk_size
+                                or subformat != _PCM_SUBFORMAT_GUID
+                                or valid_bits < 1
+                                or valid_bits > bits):
+                            raise ValueError('Unsupported extensible WAVE format')
+                        format_code = 1
+                    sample_width = bits // 8
+                    if (
+                        format_code != 1
+                        or channels < 1
+                        or rate < 1
+                        or bits not in (8, 16, 24, 32)
+                        or block_alignment != channels * sample_width
+                    ):
+                        raise ValueError('Expected uncompressed PCM WAVE')
+                    format_info = (channels, sample_width, block_alignment)
+                elif chunk_id == b'data' and data_offset is None:
+                    data_offset = chunk_start
+                    data_size = chunk_size
+
+                if format_info is not None and data_offset is not None:
                     break
-                else:
-                    self._file.seek(chunk_size, 1)
-                if chunk_size % 2:
-                    self._file.seek(1, 1)
+                self._file.seek(chunk_end)
+
+            if format_info is None or data_offset is None:
+                raise ValueError('Missing WAVE format or data chunk')
+
+            self._channels, self._sample_width, self._block_alignment = format_info
+            if data_size % self._block_alignment:
+                raise ValueError('Incomplete PCM frame in WAVE data')
+            self._frame_count = data_size // self._block_alignment
+            self._file.seek(data_offset)
         except Exception:
             self._file.close()
             raise
 
+    def getnchannels(self):
+        return self._channels
+
+    def getsampwidth(self):
+        return self._sample_width
+
     def getnframes(self):
         return self._frame_count
+
+    def getcomptype(self):
+        return 'NONE'
 
     def tell(self):
         return self._frames_read
 
     def readframes(self, count):
-        length = 2 * min(max(0, count), self._frame_count - self._frames_read)
+        remaining = self._frame_count - self._frames_read
+        frames = min(max(0, count), remaining)
+        length = frames * self._block_alignment
         data = self._file.read(length)
         if len(data) != length:
             raise EOFError('Truncated WAVE data chunk')
-        self._frames_read += len(data) // 2
+        self._frames_read += frames
         return data
+
+    def close(self):
+        self._file.close()
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
-        self._file.close()
+        self.close()
+
+
+class PCM16MonoWaveReader(PCMWaveReader):
+    """Read the 16-bit mono PCM WAVE produced by macOS afconvert."""
+
+    def __init__(self, path):
+        super().__init__(path)
+        if self.getnchannels() != 1 or self.getsampwidth() != 2:
+            self.close()
+            raise ValueError('Expected 16-bit mono PCM WAVE')
 
 
 def _pcm_block_peak(frame_data, sample_width, audioop_module=None):
     """Return the largest absolute PCM sample in one complete frame block."""
-    if len(frame_data) % sample_width:
+    if sample_width < 1 or len(frame_data) % sample_width:
         raise ValueError('Incomplete PCM sample')
     if not frame_data:
         return 0
@@ -88,7 +172,6 @@ def _pcm_block_peak(frame_data, sample_width, audioop_module=None):
                 frame_data = audioop_module.bias(frame_data, 1, -128)
             return audioop_module.max(frame_data, sample_width)
         except Exception:
-            # Keep the fallback usable on alternate runtimes or audioop builds.
             pass
     if sample_width == 1:
         return max(
@@ -117,26 +200,26 @@ def _pcm_block_peak(frame_data, sample_width, audioop_module=None):
 
 
 def decode_pcm_waveform(path, cancelled=None, audioop_module=None):
-    """Best-effort decode of an uncompressed PCM WAV into at most 512 peaks.
+    """Decode little-endian PCM WAVE into at most 512 normalized peaks.
 
-    Reads each output bin sequentially and exactly. When available, audioop's C
-    implementation accelerates peak scans; struct keeps this portable without it.
-    Returns an empty list for compressed, unsupported, malformed, or unreadable
-    files.
+    Parsing is self-contained so it works in Live runtimes without wave.py or
+    audioop. audioop is used only when a caller supplies it as an optional
+    native acceleration; the struct implementation always remains available.
+    Unsupported, malformed, compressed, or unreadable files return no peaks.
     """
     cancelled = cancelled or (lambda: False)
     try:
         if cancelled():
             return []
-        with wave.open(path, 'rb') as audio_file:
+        with PCMWaveReader(path) as audio_file:
             channels = audio_file.getnchannels()
             sample_width = audio_file.getsampwidth()
             frame_count = audio_file.getnframes()
             if (
-                channels < 1 or
-                sample_width not in (1, 2, 3, 4) or
-                audio_file.getcomptype() != 'NONE' or
-                frame_count <= 0
+                channels < 1
+                or sample_width not in (1, 2, 3, 4)
+                or audio_file.getcomptype() != 'NONE'
+                or frame_count <= 0
             ):
                 return []
 
