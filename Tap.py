@@ -52,7 +52,7 @@ import subprocess
 import sys
 import tempfile
 from urllib.parse import unquote, urlparse
-from .tap_wave import PCM16MonoWaveReader, decode_pcm_waveform, pcm16_peak
+from .tap_wave import PCM16MonoWaveReader, decode_pcm_waveform, decode_sample_preview, pcm16_peak
 try:
     import audioop
 except ImportError:
@@ -2033,54 +2033,35 @@ class Tap(ControlSurface):
                 self._remove_drum_pad_name_listeners()
             self._drum_rack_device = drum_rack_device
 
-        # A Tap reconnect clears its cached names while the Live object remains
-        # unchanged. Resend state every time, but only sweep all 128 listener
-        # registrations when the rack changes or a sentinel listener vanished.
-        if self._drum_rack_device:
-            needs_listener_setup = (
-                drum_rack_device != getattr(self, '_drum_rack_device_listener_owner', None)
-            )
-            if not needs_listener_setup:
-                try:
-                    view = self._drum_rack_device.view
-                    pads = self._drum_rack_device.drum_pads
-                    selected_has_listener = getattr(
-                        view, 'selected_drum_pad_has_listener', None
-                    )
-                    needs_listener_setup = (
-                        not callable(selected_has_listener)
-                        or not selected_has_listener(self._send_selected_drum_pad_number)
-                    )
-                    if not needs_listener_setup and pads:
-                        name_has_listener = getattr(pads[0], 'name_has_listener', None)
-                        needs_listener_setup = (
-                            not callable(name_has_listener)
-                            or not name_has_listener(self._on_drum_pad_name_changed)
+        if not self._drum_rack_device:
+            return
+
+        # Selecting a pad device also triggers a device refresh. Its rack
+        # already has name, chain and selection listeners. Check sentinels
+        # instead of re-reading 128 Live proxies on every pad change.
+        needs_setup = drum_rack_device != self._drum_rack_device_listener_owner
+        if not needs_setup:
+            try:
+                view = drum_rack_device.view
+                pads = drum_rack_device.drum_pads
+                needs_setup = not view.selected_drum_pad_has_listener(self._send_selected_drum_pad_number)
+                if not needs_setup and pads:
+                    pad = pads[0]
+                    needs_setup = not pad.name_has_listener(self._on_drum_pad_name_changed)
+                    if not needs_setup and callable(getattr(pad, 'add_chains_listener', None)):
+                        has_listener = getattr(pad, 'chains_has_listener', None)
+                        needs_setup = (
+                            pad not in self._drum_pad_chain_listeners
+                            or (callable(has_listener) and not has_listener(self._on_drum_pad_chains_changed))
                         )
-                    if not needs_listener_setup:
-                        needs_listener_setup = any(
-                            callable(getattr(pad, 'add_chains_listener', None))
-                            and (
-                                pad not in self._drum_pad_chain_listeners
-                                or (
-                                    callable(getattr(pad, 'chains_has_listener', None))
-                                    and not pad.chains_has_listener(
-                                        self._on_drum_pad_chains_changed
-                                    )
-                                )
-                            )
-                            for pad in pads
-                        )
-                except Exception:
-                    needs_listener_setup = True
-            if needs_listener_setup:
-                self._setup_drum_pad_listeners()
-                self._drum_rack_device_listener_owner = drum_rack_device
-            else:
-                # Reconnect/device refreshes still need current names and pad,
-                # but listener attachment only needs to happen once per rack.
-                self._send_all_drum_pad_names()
-                self._send_selected_drum_pad_number()
+            except Exception:
+                needs_setup = True
+        if needs_setup:
+            self._setup_drum_pad_listeners()
+            self._drum_rack_device_listener_owner = drum_rack_device
+        elif self._last_drum_pad_names_payload is None:
+            self._send_all_drum_pad_names()
+            self._send_selected_drum_pad_number()
 
     def _remove_drum_pad_name_listeners(self):
         if self._drum_rack_device:
@@ -5067,20 +5048,24 @@ class Tap(ControlSurface):
             file_path = str(sample.file_path)
         except Exception:
             file_path = ''
-        if not file_path or not os.path.isfile(file_path):
+        source_signature = self._simpler_waveform_source_signature(file_path) if file_path else None
+        if not source_signature or source_signature[0] is None:
             # Some Live/sample types expose no readable file. Tell the app
             # promptly so it uses its slow unavailable retry instead of
             # requesting the same impossible waveform every 1.25 seconds.
             self._send_simpler_waveform_unavailable(generation)
             return
 
-        source_signature = self._simpler_waveform_source_signature(file_path)
-        cached = self._simpler_waveform_cache.get(file_path)
+        # An unavailable preview must never suppress full audio-clip decoding.
+        # Replacing a sample or regenerating its analysis invalidates both hits
+        # and misses, even if Live keeps the same path.
+        cache_key = ('preview', file_path, source_signature)
+        cached = self._simpler_waveform_cache.get(cache_key)
         if cached:
             self._debug_log('Using cached Simpler waveform: {} points'.format(len(cached)))
             self._send_simpler_waveform(generation, cached)
             return
-        if self._simpler_waveform_failures.get(file_path) == source_signature:
+        if cache_key in self._simpler_waveform_failures:
             self._send_simpler_waveform_unavailable(generation)
             return
 
@@ -5089,7 +5074,7 @@ class Tap(ControlSurface):
             return
         self._simpler_waveform_pending.add(pending_key)
         self._simpler_waveform_polling.add(pending_key)
-        self.schedule_message(5, lambda: self._poll_simpler_waveform(generation, file_path, 0))
+        self.schedule_message(1, lambda: self._poll_simpler_waveform(generation, cache_key, 0))
 
         start_worker = False
         with self._simpler_waveform_lock:
@@ -5117,23 +5102,24 @@ class Tap(ControlSurface):
                     self._simpler_waveform_pending.discard(pending_key)
                 self._debug_log('Could not start Simpler waveform worker: {}'.format(str(error)))
 
-    def _poll_simpler_waveform(self, generation, file_path, attempt):
+    def _poll_simpler_waveform(self, generation, cache_key, attempt):
+        _, file_path, _ = cache_key
         pending_key = (generation, file_path)
         if generation != self._simpler_waveform_generation:
             self._simpler_waveform_polling.discard(pending_key)
             return
-        cached = self._simpler_waveform_cache.get(file_path)
+        cached = self._simpler_waveform_cache.get(cache_key)
         if cached:
             self._simpler_waveform_polling.discard(pending_key)
             self._send_simpler_waveform(generation, cached)
             return
         if pending_key not in self._simpler_waveform_pending:
             self._simpler_waveform_polling.discard(pending_key)
-            if file_path in self._simpler_waveform_failures:
+            if cache_key in self._simpler_waveform_failures:
                 self._send_simpler_waveform_unavailable(generation)
             return
         if attempt < 120 and pending_key in self._simpler_waveform_polling:
-            self.schedule_message(5, lambda: self._poll_simpler_waveform(generation, file_path, attempt + 1))
+            self.schedule_message(5, lambda: self._poll_simpler_waveform(generation, cache_key, attempt + 1))
         else:
             self._simpler_waveform_polling.discard(pending_key)
 
@@ -5146,15 +5132,15 @@ class Tap(ControlSurface):
                 return None
         return (file_signature(file_path), file_signature(file_path + '.asd'))
 
-    def _cache_simpler_waveform(self, file_path, peaks):
+    def _cache_simpler_waveform(self, cache_key, peaks):
         self._debug_log('Cached Simpler waveform: {} points'.format(len(peaks)))
-        self._simpler_waveform_cache[file_path] = tuple(peaks)
-        self._simpler_waveform_failures.pop(file_path, None)
-        if file_path in self._simpler_waveform_failure_order:
-            self._simpler_waveform_failure_order.remove(file_path)
-        if file_path in self._simpler_waveform_cache_order:
-            self._simpler_waveform_cache_order.remove(file_path)
-        self._simpler_waveform_cache_order.append(file_path)
+        self._simpler_waveform_cache[cache_key] = tuple(peaks)
+        self._simpler_waveform_failures.pop(cache_key, None)
+        if cache_key in self._simpler_waveform_failure_order:
+            self._simpler_waveform_failure_order.remove(cache_key)
+        if cache_key in self._simpler_waveform_cache_order:
+            self._simpler_waveform_cache_order.remove(cache_key)
+        self._simpler_waveform_cache_order.append(cache_key)
         # A Drum Rack commonly has 16 or more unique Simpler samples. Keeping
         # a full rack cached prevents repeated decode spikes when revisiting
         # pads; each entry contains at most 512 compact amplitude values.
@@ -5162,11 +5148,11 @@ class Tap(ControlSurface):
             oldest = self._simpler_waveform_cache_order.pop(0)
             self._simpler_waveform_cache.pop(oldest, None)
 
-    def _cache_simpler_waveform_failure(self, file_path, source_signature):
-        self._simpler_waveform_failures[file_path] = source_signature
-        if file_path in self._simpler_waveform_failure_order:
-            self._simpler_waveform_failure_order.remove(file_path)
-        self._simpler_waveform_failure_order.append(file_path)
+    def _cache_simpler_waveform_failure(self, cache_key, source_signature):
+        self._simpler_waveform_failures[cache_key] = source_signature
+        if cache_key in self._simpler_waveform_failure_order:
+            self._simpler_waveform_failure_order.remove(cache_key)
+        self._simpler_waveform_failure_order.append(cache_key)
         while len(self._simpler_waveform_failure_order) > 128:
             oldest = self._simpler_waveform_failure_order.pop(0)
             self._simpler_waveform_failures.pop(oldest, None)
@@ -5335,11 +5321,14 @@ class Tap(ControlSurface):
                 continue
 
             try:
-                peaks = self._decode_audio_waveform(
-                    file_path,
-                    'tap-simpler-',
-                    cancelled=lambda: self._simpler_waveform_job_is_cancelled(generation, file_path),
-                )
+                # Never launch afconvert or scan the whole source for a pad.
+                # The full audio-clip decoder remains independent.
+                def cancelled():
+                    return self._simpler_waveform_job_is_cancelled(generation, file_path)
+
+                peaks = self._simpler_waveform_from_asd(file_path, cancelled=cancelled, preview=True)
+                if not peaks and not cancelled():
+                    peaks = decode_sample_preview(file_path, cancelled=cancelled, audioop_module=audioop)
             except Exception as error:
                 self._debug_log('Simpler waveform worker failed: {}'.format(str(error)))
                 peaks = []
@@ -5350,110 +5339,107 @@ class Tap(ControlSurface):
                     generation == self._simpler_waveform_generation and
                     not (next_job and next_job[:2] != (generation, file_path))
                 )
+                cache_key = ('preview', file_path, source_signature)
                 if peaks and is_current:
-                    self._cache_simpler_waveform(file_path, peaks)
+                    self._cache_simpler_waveform(cache_key, peaks)
                 elif not peaks and is_current:
-                    self._cache_simpler_waveform_failure(file_path, source_signature)
+                    self._cache_simpler_waveform_failure(cache_key, source_signature)
                 self._simpler_waveform_pending.discard(pending_key)
 
-    def _simpler_waveform_from_asd(self, file_path, cancelled=None):
-        """Read Live's cached waveform overview when pack audio is encrypted."""
+    def _simpler_waveform_from_asd(self, file_path, cancelled=None, preview=False):
+        """Read a normalized overview, with a fixed work budget for Drum Rack previews."""
         cancelled = cancelled or (lambda: False)
         analysis_path = file_path + '.asd'
-        if not os.path.isfile(analysis_path):
+        tag = b'\x00\x13SampleOverViewLevel'
+        declaration = 'InterleavedBinData'.encode('utf-16le')
+        target = 112 if preview else 512
+        if cancelled():
             return []
         try:
             with open(analysis_path, 'rb') as analysis_file:
-                if os.fstat(analysis_file.fileno()).st_size <= 0:
-                    return []
-                tag = b'\x00\x13SampleOverViewLevel'
-                scan_chunk_size = 256 * 1024
-                overlap = b''
+                file_size = os.fstat(analysis_file.fileno()).st_size
+                scan_end = min(file_size, 512 * 1024) if preview else file_size
+                interleaved = False
                 amplitudes = []
-                while not cancelled():
-                    chunk = analysis_file.read(scan_chunk_size)
-                    if not chunk:
+                offset = 0
+                tags_seen = 0
+                while offset < scan_end and not cancelled():
+                    analysis_file.seek(offset)
+                    data = analysis_file.read(min(256 * 1024, scan_end - offset))
+                    if len(data) < len(tag):
                         break
-                    data = overlap + chunk
-                    data_start = analysis_file.tell() - len(data)
-                    search_from = 0
+                    start = 0
                     while not cancelled():
-                        offset = data.find(tag, search_from)
-                        if offset < 0:
+                        index = data.find(tag, start)
+                        if index < 0:
                             break
-                        search_from = offset + len(tag)
-                        body_position = data_start + offset + len(tag)
-                        resume_position = analysis_file.tell()
-                        try:
-                            analysis_file.seek(body_position)
-                            header = analysis_file.read(8)
-                            if len(header) != 8:
-                                continue
-                            version, value_count = struct.unpack('<II', header)
-                            if value_count <= 0 or value_count > 65536:
-                                continue
-                            if version == 0:
-                                value_size = 2
-                                value_format = 'e'
-                            elif version == 2:
-                                value_size = 4
-                                value_format = 'f'
-                            else:
-                                continue
-                            raw_values = analysis_file.read(value_count * value_size)
-                        finally:
-                            analysis_file.seek(resume_position)
-                        if len(raw_values) != value_count * value_size:
+                        tags_seen += 1
+                        if preview and tags_seen > 8:
+                            break
+                        start = index + len(tag)
+                        analysis_file.seek(offset + start)
+                        header = analysis_file.read(8)
+                        if len(header) < 8:
+                            break
+                        identifier, count = struct.unpack('<II', header)
+                        # Live's Core Library declares InterleavedBinData first.
+                        # Subsequent identifiers are object IDs (including 2),
+                        # not sample formats. Values are half-float min/max pairs.
+                        if count == 18 and analysis_file.read(36) == declaration:
+                            interleaved = True
                             continue
-
+                        if interleaved or identifier == 0:
+                            size, fmt = 2, 'e'
+                        elif identifier == 2:
+                            size, fmt = 4, 'f'
+                        else:
+                            continue
+                        position = offset + start + 8
+                        if (not preview and count > 65536) or count < 2 or count % 2 or position + count * size > file_size:
+                            continue
+                        # Two channels can contribute four values per bin. Reduce
+                        # directly to the wire resolution, including the final bin.
+                        bins = (count + 3) // 4
+                        points = min(target, bins)
+                        if points <= len(amplitudes):
+                            continue
                         candidate = []
-                        group = []
-                        invalid = False
-                        for value_index, value_tuple in enumerate(
-                                struct.iter_unpack('<{}'.format(value_format), raw_values)):
-                            if value_index % 2048 == 0:
-                                if cancelled():
-                                    return []
-                                # Keep analysis parsing cooperative. This is
-                                # effectively low-priority background work,
-                                # without touching any Live object off-thread.
-                                time.sleep(0.001)
-                            value = value_tuple[0]
-                            if not math.isfinite(value):
-                                invalid = True
+                        for point in range(points):
+                            if point % 16 == 0 and cancelled():
+                                return []
+                            first = (point * bins // points) * 4
+                            end = min(count, ((point + 1) * bins // points) * 4)
+                            # Even a multi-hour overview gets a bounded window
+                            # per column. Preserve the attack and the very end.
+                            if preview and end - first > 64:
+                                if point == points - 1:
+                                    first = end - 64
+                                end = first + 64
+                            if analysis_file.tell() != position + first * size:
+                                analysis_file.seek(position + first * size)
+                            values = struct.unpack(
+                                '<{}{}'.format(end - first, fmt),
+                                analysis_file.read((end - first) * size),
+                            )
+                            if not all(map(math.isfinite, values)):
+                                candidate = []
                                 break
-                            group.append(abs(value))
-                            if len(group) == 4:
-                                candidate.append(max(group))
-                                group = []
-                        if invalid:
-                            continue
-                        if group:
-                            candidate.append(max(group))
+                            candidate.append(max(abs(min(values)), abs(max(values))))
                         if len(candidate) > len(amplitudes):
                             amplitudes = candidate
-                        # 512 bins are the most Tap can retain. Stop after the
-                        # first overview at that resolution instead of scanning
-                        # every finer analysis level in a large .asd file.
-                        if len(amplitudes) >= 512:
+                        if len(amplitudes) == target or (interleaved and amplitudes):
                             break
-                    if len(amplitudes) >= 512:
+                    if len(amplitudes) == target or (interleaved and amplitudes) or (preview and tags_seen > 8):
                         break
-                    overlap = data[-(len(tag) - 1):]
-                    time.sleep(0.001)
-            if cancelled() or not amplitudes:
-                return []
-            if len(amplitudes) > 512:
-                reduced = []
-                for point_index in range(512):
-                    start = int(float(point_index) * len(amplitudes) / 512.0)
-                    end = max(start + 1, int(float(point_index + 1) * len(amplitudes) / 512.0))
-                    reduced.append(max(amplitudes[start:end]))
-                amplitudes = reduced
-            maximum = max(amplitudes)
-            if maximum <= 0.0:
-                return [0 for _ in amplitudes]
-            return [max(0, min(127, int(round(value * 127.0 / maximum)))) for value in amplitudes]
+                    offset += len(data) - len(tag) + 1
+                if cancelled() or not amplitudes:
+                    return []
+                maximum = max(amplitudes)
+                if maximum <= 0.0:
+                    return [0 for _ in amplitudes]
+                return [int(round(value / maximum * 127.0)) for value in amplitudes]
+        except FileNotFoundError:
+            return []
         except (EOFError, OSError, TypeError, ValueError, struct.error) as error:
             self._debug_log('Simpler ASD waveform decode failed for {}: {}'.format(analysis_path, str(error)))
             return []
@@ -6047,7 +6033,7 @@ class Tap(ControlSurface):
         
         selected_track = self.song().view.selected_track
         current_device = selected_track.view.selected_device
-        if not current_device or not self._is_device_in_any_drum_pad(current_device):
+        if not current_device or current_device == self._drum_rack_device:
             return
 
         # Selecting a nested device can also make Live select its containing
@@ -6055,6 +6041,8 @@ class Tap(ControlSurface):
         # we continue, controls may still be mapped to the enclosing rack for
         # one tick and would immediately select that rack again.
         if self._is_device_in_drum_pad(current_device):
+            return
+        if not self._is_device_in_any_drum_pad(current_device):
             return
         
         selected_drum_pad = self._get_selected_drum_pad(self._drum_rack_device)
@@ -7449,6 +7437,9 @@ class Tap(ControlSurface):
             pass
 
     def _send_current_project_state(self):
+        # Tap clears its pad names on reconnect even if the rack is unchanged.
+        self._last_drum_pad_names_payload = None
+        self._last_drum_pad_note = None
         self.old_clips_array = []
         self._invalidate_track_sliced_simpler()
         self._sync_selected_track_device_topology_listener()

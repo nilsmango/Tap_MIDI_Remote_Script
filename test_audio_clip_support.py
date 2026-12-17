@@ -16,7 +16,7 @@ import wave
 from urllib.parse import unquote, urlparse
 from unittest.mock import patch
 
-from tap_wave import PCM16MonoWaveReader, decode_pcm_waveform, pcm16_peak
+from tap_wave import PCM16MonoWaveReader, decode_pcm_waveform, decode_sample_preview, pcm16_peak
 
 try:
     import audioop
@@ -43,6 +43,8 @@ METHOD_NAMES = {
     "_send_simpler_waveform_unavailable",
     "_simpler_waveform_job_is_cancelled",
     "_run_simpler_waveform_worker",
+    "_request_simpler_waveform",
+    "_poll_simpler_waveform",
     "_audio_clip_navigation_availability",
     "_select_adjacent_audio_clip",
     "_send_all_drum_pad_names",
@@ -146,6 +148,7 @@ def extracted_methods():
         "urlparse": urlparse,
         "PCM16MonoWaveReader": PCM16MonoWaveReader,
         "decode_pcm_waveform": decode_pcm_waveform,
+        "decode_sample_preview": decode_sample_preview,
         "pcm16_peak": pcm16_peak,
         "audioop": audioop,
     }
@@ -702,6 +705,100 @@ class AudioClipSupportTests(unittest.TestCase):
                 self.harness._simpler_audio_file_has_supported_header(audio_file.name)
             )
 
+    def test_pad_device_refresh_does_not_sweep_unchanged_rack(self):
+        class Pads:
+            def __getitem__(self, index):
+                if index != 0:
+                    raise AssertionError("read past listener sentinel")
+                return types.SimpleNamespace(name_has_listener=lambda _: True)
+
+            def __iter__(self):
+                raise AssertionError("unexpected pad sweep")
+
+        view = types.SimpleNamespace(selected_drum_pad_has_listener=lambda _: True)
+        rack = types.SimpleNamespace(drum_pads=Pads(), view=view)
+        self.harness._drum_rack_device = rack
+        self.harness._drum_rack_device_listener_owner = rack
+        self.harness._last_drum_pad_names_payload = "36,Kick"
+        self.harness._sync_drum_rack_device(rack)
+        self.assertEqual(getattr(self.harness, "drum_listener_setups", 0), 0)
+        self.assertEqual(getattr(self.harness, "drum_selection_sends", 0), 0)
+        self.assertFalse(self.harness.sent)
+
+    def test_core_library_analysis_ids_are_not_sample_formats(self):
+        tag = b"\x00\x13SampleOverViewLevel"
+        declaration = tag + struct.pack("<II", 1, 18) + "InterleavedBinData".encode("utf-16le")
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "kick.aif"
+            sidecar = pathlib.Path(str(path) + ".asd")
+            for identifier in (2, 6, 15):
+                with self.subTest(identifier=identifier):
+                    sidecar.write_bytes(
+                        declaration + b"\x00" * 20 + tag
+                        + struct.pack("<II8e", identifier, 8, -1, 0, 0, 0, 0, 0.5, 0, 0)
+                        + tag + struct.pack("<II2e", identifier + 1, 2, -1, 0.5)
+                    )
+                    self.assertEqual(
+                        self.harness._simpler_waveform_from_asd(str(path), preview=True),
+                        [127, 64],
+                    )
+
+    def test_preview_limits_large_analysis_work_and_includes_tail(self):
+        tag = b"\x00\x13SampleOverViewLevel"
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "long.aif")
+            with open(path + ".asd", "wb") as analysis:
+                analysis.write(tag + struct.pack("<II", 0, 4_000_000))
+                analysis.write(struct.pack("<e", -1))
+                analysis.seek(2 * (4_000_000 - 2), 1)
+                analysis.write(struct.pack("<e", 0.5))
+            peaks = self.harness._simpler_waveform_from_asd(path, preview=True)
+            self.assertEqual(peaks, [127] + [0] * 110 + [64])
+            self.assertEqual(self.harness._simpler_waveform_from_asd(
+                path, cancelled=lambda: True, preview=True), [])
+
+    def test_simpler_request_never_converts_and_reuses_only_current_preview(self):
+        callbacks = []
+        self.harness.schedule_message = lambda _, callback: callbacks.append(callback)
+        # Drive the single worker synchronously between request and poll.
+        self.harness._simpler_waveform_worker_running = True
+        with tempfile.TemporaryDirectory() as directory, patch.object(subprocess, "Popen") as convert:
+            path = os.path.join(directory, "kick.wav")
+            self.harness._simpler_sample = types.SimpleNamespace(file_path=path)
+            with wave.open(path, "wb") as audio:
+                audio.setparams((1, 2, 44100, 0, "NONE", ""))
+                audio.writeframes(struct.pack("<hh", 0, -100))
+            self.harness._request_simpler_waveform()
+            self.harness._request_simpler_waveform()
+            self.assertEqual(len(callbacks), 1)
+            self.harness._run_simpler_waveform_worker()
+            callbacks.pop()()
+            self.assertEqual(self.harness.sent[-1], (0x41, (2, 0, 1, 0, 127)))
+            self.harness._simpler_waveform_generation += 1
+            self.harness._request_simpler_waveform()
+            self.assertFalse(callbacks)
+            self.assertEqual(self.harness.sent[-1], (0x41, (2, 1, 1, 0, 127)))
+
+            # An unsupported replacement may later gain a usable Live overview.
+            pathlib.Path(path).write_bytes(b"fLaC")
+            self.harness._simpler_waveform_worker_running = True
+            self.harness._request_simpler_waveform()
+            self.harness._run_simpler_waveform_worker()
+            callbacks.pop()()
+            self.assertEqual(self.harness.sent[-1], (0x41, (2, 1, 2)))
+            self.assertNotIn(path, self.harness._simpler_waveform_failures)
+            self.harness._request_simpler_waveform()
+            self.assertFalse(callbacks)
+            pathlib.Path(path + ".asd").write_bytes(
+                b"\x00\x13SampleOverViewLevel" + struct.pack("<II4e", 0, 4, -1, 0, 0, 0)
+            )
+            self.harness._simpler_waveform_worker_running = True
+            self.harness._request_simpler_waveform()
+            self.harness._run_simpler_waveform_worker()
+            callbacks.pop()()
+            self.assertEqual(self.harness.sent[-1], (0x41, (2, 1, 1, 127)))
+            convert.assert_not_called()
+
     def test_simpler_worker_stops_stale_work_and_processes_latest_job(self):
         self.harness._simpler_waveform_generation = 7
         self.harness._simpler_waveform_worker_running = True
@@ -715,12 +812,12 @@ class AudioClipSupportTests(unittest.TestCase):
                 return ()
             return (4, 12, 27)
 
-        self.harness._decode_audio_waveform = decode
+        self.harness._simpler_waveform_from_asd = decode
 
         self.harness._run_simpler_waveform_worker()
 
-        self.assertNotIn("stale.aif", self.harness._simpler_waveform_failures)
-        self.assertEqual(self.harness._simpler_waveform_cache["latest.aif"], (4, 12, 27))
+        self.assertNotIn(("preview", "stale.aif", (1, 2)), self.harness._simpler_waveform_failures)
+        self.assertEqual(self.harness._simpler_waveform_cache[("preview", "latest.aif", (3, 4))], (4, 12, 27))
         self.assertEqual(self.harness._simpler_waveform_pending, set())
         self.assertFalse(self.harness._simpler_waveform_worker_running)
 

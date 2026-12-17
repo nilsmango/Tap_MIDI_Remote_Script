@@ -6876,8 +6876,10 @@ class TransportTests(unittest.TestCase):
             end_marker = 4.0
             length = 4.0
 
+            notes = (note,)
+
             def get_notes_extended(self, *_):
-                return (note,)
+                return self.notes
 
             def apply_note_modifications(self, notes):
                 self.applied = tuple(notes)
@@ -6945,6 +6947,21 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(note.velocity_deviation, -27)
         self.assertEqual(clip.applied, (note,))
         self.assertEqual(harness.invalidations, [(("notes",), {"immediate": True})])
+
+        # A multi-note resize uses one chunk per changed note. Live must see
+        # both final lengths in a single apply, only after the final chunk.
+        second = Note()
+        second.note_id = 0x123424
+        clip.notes = (note, second)
+        second_record = five_byte(second.note_id) + [60] + magnitude(0) + magnitude(1250) + [70, 127, 0, 0]
+        harness.handle_sysex([0xF0, 16, ord("$")] + second_record + [0xF7])
+        self.assertEqual(second.duration, 0.25)
+        self.assertEqual(len(harness.invalidations), 1)
+        record[9:12] = magnitude(875)
+        harness.handle_sysex([0xF0, 16, ord("_")] + record + [0xF7])
+        self.assertEqual(clip.applied, (note, second))
+        self.assertEqual((note.duration, second.duration), (0.875, 1.25))
+        self.assertEqual(len(harness.invalidations), 2)
 
     def test_unrelated_non_chunked_message_does_not_cancel_active_stream(self):
         harness = SysExHarness()
