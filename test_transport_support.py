@@ -8503,5 +8503,23 @@ class TransportTests(unittest.TestCase):
         self.assertIn("_send_groove_edit_result", attributes)
 
 
+class MutatorPatternTests(unittest.TestCase):
+    _mutator_pattern_roles = staticmethod(extracted_method("_mutator_pattern_roles"))
+
+    def test_repeated_a_and_b_prime_patterns_use_the_expected_sections(self):
+        expected = {
+            19: [0, 0, 0, 5],
+            20: [0, 0, 0, 5, 0, 0, 0, 13],
+            21: [0, 0, 0, 0, 0, 0, 0, 5],
+            22: [0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 13],
+        }
+        for preset, roles in expected.items():
+            with self.subTest(preset=preset):
+                self.assertEqual(self._mutator_pattern_roles(preset), roles)
+                if 13 in roles:
+                    self.assertEqual(roles[-1], 13)
+                    self.assertIn(5, roles)
+
+
 if __name__ == "__main__":
     unittest.main()

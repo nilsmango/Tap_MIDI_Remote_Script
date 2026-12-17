@@ -62,7 +62,7 @@ import time
 from types import MappingProxyType
 
 
-secret_version_number = 60
+secret_version_number = 61
 
 
 mixer, transport = None, None
@@ -15713,6 +15713,10 @@ class Tap(ControlSurface):
             16: [0, 0, 5, 5, 16, 16],
             17: [0, 0, 5, 16],
             18: [0, 0, 5, 5, 0, 0, 16, 16],
+            19: [0, 0, 0, 5],
+            20: [0, 0, 0, 5, 0, 0, 0, 13],
+            21: [0, 0, 0, 0, 0, 0, 0, 5],
+            22: [0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 13],
         }
         return patterns.get(int(preset), patterns[9])
 
@@ -17828,6 +17832,7 @@ class Tap(ControlSurface):
                     generated_section_cache[role] = tuple(dict(value) for value in section_values)
                     specs.extend(self._mutator_place_section_values(section_payload(section_values), section_start, original_loop_length))
                 elif role == 13 and 5 in generated_section_cache:
+                    # B' starts from the already-mutated B values and gets another pass.
                     section_values = self._mutator_make_section_values(
                         generated_section_cache[5],
                         role,
