@@ -1,5 +1,5 @@
 # Tap
-Version: 2.1.1
+Version: 2.1.2
 
 An Ableton Live MIDI Remote Script for the iOS app 7III Tap by project7III.
 
