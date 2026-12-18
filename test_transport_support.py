@@ -453,6 +453,7 @@ class PlayingNoteFeedbackHarness:
     CLIP_PLAYING_STATUS_CC = 70
     CLIP_PLAYING_STATUS_CHANNEL = 11
     _flush_playing_note_feedback = extracted_method("_flush_playing_note_feedback")
+    _playing_note_feedback_changes = extracted_method("_playing_note_feedback_changes")
     _check_clip_playing_status = extracted_method("_check_clip_playing_status")
 
     def __init__(self, slots=()):
@@ -528,8 +529,10 @@ class NoteTransferHarness:
     def song(self):
         return self._song
 
-    def _mutator_allows_source_note_time(self, _clip, _time):
-        return True
+    _mutator_allows_source_note_time = extracted_method("_mutator_allows_source_note_time")
+
+    def _mutator_source_note_range(self, _clip):
+        return None
 
     def _send_note_add_result(self, transaction_id, success, error_code, note_ids):
         self.results.append((transaction_id, success, error_code, list(note_ids)))
@@ -1037,7 +1040,7 @@ class TransportTests(unittest.TestCase):
         harness._remove_scene_property_listeners(1)
         self.assertTrue(all(not listeners for listeners in scene.listeners.values()))
 
-    def test_protocol_60_mixer_gesture_groups_all_values_into_one_undo(self):
+    def test_mixer_gesture_groups_all_values_into_one_undo(self):
         class Parameter:
             min = 0.0
             max = 1.0
@@ -1074,23 +1077,342 @@ class TransportTests(unittest.TestCase):
                 if started:
                     self.undo_ends += 1
 
-            def _parameter_target_value_from_normalized(self, parameter, normalized):
-                return parameter.min + (parameter.max - parameter.min) * normalized
+            _parameter_target_value_from_normalized = extracted_method("_parameter_target_value_from_normalized")
+
+            def _parameter_is_tap_virtual(self, _):
+                return False
 
         harness = Harness()
-        harness._handle_mixer_control([0xF0, 0x28, 5, 7, 0, 20, 0xF7])
-        harness._handle_mixer_control([0xF0, 0x28, 5, 7, 1, 32, 0xF7])
-        harness._handle_mixer_control([0xF0, 0x28, 5, 7, 0, 64, 0xF7])
-        harness._handle_mixer_control([0xF0, 0x28, 5, 7, 0, 100, 0xF7])
-        harness._handle_mixer_control([0xF0, 0x28, 5, 7, 2, 100, 0xF7])
-        harness._handle_mixer_control([0xF0, 0x28, 5, 7, 2, 100, 0xF7])
+        harness._handle_mixer_control([0xF0, 0x28, 5, 7, 20, 0xF7])
+        harness._handle_mixer_control([0xF0, 0x28, 0x15, 7, 0xF7])
+        harness._handle_mixer_control([0xF0, 0x28, 5, 7, 64, 0xF7])
+        harness._handle_mixer_control([0xF0, 0x28, 5, 7, 100, 0xF7])
+        harness._handle_mixer_control([0xF0, 0x28, 0x25, 7, 0xF7])
+        harness._handle_mixer_control([0xF0, 0x28, 0x25, 7, 0xF7])
 
-        self.assertEqual(SECRET_VERSION_NUMBER, 60)
+        self.assertEqual(SECRET_VERSION_NUMBER, 62)
         self.assertAlmostEqual(harness.parameter.value, 100.0 / 127.0)
         self.assertEqual(harness.parameter.begin_count, 1)
         self.assertEqual(harness.parameter.end_count, 1)
         self.assertEqual((harness.undo_begins, harness.undo_ends), (1, 1))
         self.assertEqual(harness._active_mixer_control_gestures, {})
+
+    def test_direct_dial_validation_and_interleaved_mixer_gestures(self):
+        class Harness(SysExHarness):
+            _handle_full_sysex = extracted_method("_handle_full_sysex")
+            _set_device_control_high_resolution = extracted_method("_set_device_control_high_resolution")
+            _device_controls = tuple(range(8))
+
+            def song(self):
+                return type("Song", (), {"view": type("View", (), {"selected_track": 1})()})()
+
+            def _track_midi_control_entry_for_kind(self, kind, track):
+                return kind
+
+            def _set_track_midi_control_normalized_value(self, entry, value, track):
+                self.received.append((entry, value, track))
+
+            def _handle_mixer_control(self, message):
+                self.received.append(message)
+
+        harness = Harness()
+        harness.handle_sysex([0xF0, 60, 36, 65, 0xF7])
+        start = [0xF0, 0x27, 0x63, 127, 127, 0xF7]
+        for bad in [start[:-2] + [0xF7], start[:-1] + [0, 0xF7]]:
+            harness.handle_sysex(bad)
+        harness.handle_sysex([0xF0, 0x27, 0, 4, 3, 127, 127, 0xF7])
+        harness.handle_sysex([0xF0, 0x27, 0x68, 0xF7])
+        for index, value in [(2, 128), (3, 128), (4, -1)]:
+            bad = start.copy()
+            bad[index] = value
+            harness.handle_sysex(bad)
+        self.assertEqual(harness.received, [])
+        self.assertEqual(harness.logs, [])
+        harness.handle_sysex(start)
+        mixer = [0xF0, 0x28, 0x15, 7, 0xF7]
+        harness.handle_sysex(mixer)
+        self.assertEqual(harness.received, [("mod_wheel", 1.0, 1), mixer])
+        self.assertEqual(harness._sysex_buffers[60]["bytes"], [65])
+
+    def test_feedback_throttles_before_mapping_but_never_skips_cc_or_forced_display(self):
+        class Parameter:
+            reads = 0
+            min = -1.0
+            max = 1.0
+
+            @property
+            def value(self):
+                self.reads += 1
+                return 0.5
+
+            def str_for_value(self, raw):
+                return str(raw)
+
+        class Harness:
+            _send_parameter_feedback = extracted_method("_send_parameter_feedback")
+            _parameter_normalized_value_from_raw = extracted_method("_parameter_normalized_value_from_raw")
+            _parameter_display_value = extracted_method("_parameter_display_value")
+            _format_display_value_numbers = staticmethod(str)
+            _send_live_dial_value = extracted_method("_send_live_dial_value")
+            _sanitize_sysex_text = staticmethod(str)
+            SYSEX_OUTGOING_MAX_CHUNK_LENGTH = 240
+            PARAMETER_DISPLAY_FEEDBACK_INTERVAL = 1.0
+            _last_parameter_display_feedback_times = {2: time.monotonic()}
+            _last_sent_parameter_displays = {}
+            _last_sent_parameter_normalized_values = {}
+            _last_sent_parameter_cc_values = {}
+            mappings = 0
+            sent = []
+
+            def _is_current_parameter_for_control(self, index, parameter):
+                self.mappings += 1
+                return parameter is current
+
+            def send_cc(self, cc, channel, value):
+                self.sent.append((cc, channel, value))
+
+            def _send_tap_midi(self, message):
+                self.sent.append(message)
+
+        current, stale, harness = Parameter(), Parameter(), Harness()
+        harness._send_parameter_feedback(2, current, throttle_display=True)
+        self.assertEqual((harness.mappings, current.reads), (0, 0))
+        harness._send_parameter_feedback(2, current, send_cc=True, throttle_display=True)
+        self.assertEqual(harness.sent, [(74, 8, 95)])
+        harness._send_parameter_feedback(2, stale, force_display=True)
+        harness._send_parameter_feedback(2, current, send_cc=True, throttle_display=True, force_display=True)
+        self.assertEqual(harness.sent, [(74, 8, 95), (0xF0, 0x28, 1, 0x42, 75, 48, 46, 53, 0xF7)])
+        self.assertEqual((harness.mappings, current.reads, stale.reads), (3, 2, 0))
+
+    def test_parameter_gesture_uses_step_count_without_formatting_options(self):
+        class Options:
+            def __len__(self):
+                return 5
+
+            def __iter__(self):
+                raise AssertionError("labels not needed for a drag")
+
+        class Parameter:
+            min = -5.0
+            max = 5.0
+            is_quantized = True
+            value_items = Options()
+
+        class Harness:
+            _parameter_target_value_from_normalized = extracted_method("_parameter_target_value_from_normalized")
+            virtual = False
+
+            def _parameter_is_tap_virtual(self, parameter):
+                return self.virtual
+
+        harness, parameter = Harness(), Parameter()
+        target = harness._parameter_target_value_from_normalized
+        self.assertEqual(target(parameter, 0.625), 2.5)
+        parameter.is_quantized = False
+        self.assertEqual(target(parameter, 0.625), 1.25)
+        harness.virtual = True
+        self.assertEqual(target(parameter, 0.625), 2.5)
+        parameter.is_quantized = True
+        parameter.value_items = ()
+        self.assertEqual(target(parameter, 0.625), 1)
+        parameter.max = parameter.min
+        self.assertIsNone(target(parameter, 0.625, skip_fixed=True))
+        self.assertEqual(target(parameter, 0.625), -5.0)
+
+    def test_meter_subscriptions_follow_track_identity_and_reject_delayed_callbacks(self):
+        class Track:
+            has_audio_output = True
+            output_meter_right = 0.11
+
+            def __init__(self, level):
+                self.output_meter_left = level
+                self.left, self.right = [], []
+                self.add_output_meter_left_listener = self.left.append
+                self.add_output_meter_right_listener = self.right.append
+                self.output_meter_left_has_listener = self.left.__contains__
+                self.output_meter_right_has_listener = self.right.__contains__
+                self.remove_output_meter_left_listener = self.left.remove
+                self.remove_output_meter_right_listener = self.right.remove
+
+        class Harness:
+            _sync_visible_meter_listeners = extracted_method("_sync_visible_meter_listeners")
+            _create_level_change_handler = extracted_method("_create_level_change_handler")
+            _on_output_level_changed = extracted_method("_on_output_level_changed")
+            _track_has_output_meter = extracted_method("_track_has_output_meter")
+            _remove_output_meter_listener_pair = extracted_method("_remove_output_meter_listener_pair")
+            _mixer_meter_targets = {}
+            _last_meter_values = {}
+            _last_meter_activity_times = {}
+            _track_level_listeners = {}
+            _return_level_listeners = {}
+            _master_level_listeners = {}
+            mixer_status = True
+            master_track = Track(0.99)
+            return_tracks = []
+            sent = []
+
+            def song(self):
+                return self
+
+            def _send_midi(self, packet):
+                self.sent.append(packet)
+
+        harness = Harness()
+        a, b = Track(0.25), Track(0.5)
+        sync = harness._sync_visible_meter_listeners
+        sync({0: a, 1: b, 127: harness.master_track})
+        old_left, master = a.left[0], harness.master_track.left[0]
+        harness.sent.clear()
+        sync({0: a, 1: b, 127: harness.master_track})
+        self.assertIs(a.left[0], old_left)
+        self.assertEqual(harness.sent, [])
+        sync({0: b, 1: a, 127: harness.master_track})
+        self.assertEqual(harness.sent, [(0xB9, 0, 50), (0xBA, 0, 11), (0xB9, 1, 25), (0xBA, 1, 11)])
+        self.assertIs(harness.master_track.left[0], master)
+        self.assertEqual((len(a.left), len(a.right)), (1, 1))
+        harness.sent.clear()
+        b.output_meter_left = 0.85
+        old_left()
+        self.assertEqual(harness.sent, [])
+        b.left[0]()
+        self.assertEqual(harness.sent, [(0xB9, 0, 85)])
+        a.has_audio_output = False
+        sync({0: b, 1: a})
+        self.assertEqual(harness.sent[-2:], [(0xB9, 1, 0), (0xBA, 1, 0)])
+        self.assertEqual(set(harness._last_meter_activity_times), {(0, "left"), (0, "right")})
+        self.assertEqual(harness.master_track.left, [])
+
+    def test_text_sysex_escapes_every_reserved_symbol_once_and_preserves_frame_boundaries(self):
+        class Harness:
+            SYSEX_OUTGOING_MAX_CHUNK_LENGTH = 8
+            _escape_sysex_string = extracted_method("_escape_sysex_string")
+            _send_sys_ex_message = extracted_method("_send_sys_ex_message")
+            _sanitize_sysex_text = staticmethod(str)
+            packets = []
+
+            def _send_tap_midi(self, packet):
+                self.packets.append(packet)
+
+        constants = [node for node in tap_class_node().body if isinstance(node, ast.Assign)
+                     and node.targets[0].id in ("SYSEX_STRING_ESCAPE_TABLE", "SYSEX_STRING_ESCAPE_PAIRS", "SYSEX_STRING_RESERVED_SYMBOLS")]
+        namespace = {}
+        exec(compile(ast.Module(body=constants, type_ignores=[]), str(SOURCE), "exec"), namespace)
+        Harness.SYSEX_STRING_ESCAPE_TABLE = namespace["SYSEX_STRING_ESCAPE_TABLE"]
+        Harness.SYSEX_STRING_ESCAPE_PAIRS = namespace["SYSEX_STRING_ESCAPE_PAIRS"]
+        harness = Harness()
+        symbols = "".join(namespace["SYSEX_STRING_RESERVED_SYMBOLS"])
+        for repeat in (1, 2, 64):
+            escaped = "".join(chr(92) + s for s in symbols)
+            self.assertEqual(harness._escape_sysex_string("abc" + symbols * repeat), "abc" + escaped * repeat)
+        for size in (0, 1, 7, 8, 9, 16, 17):
+            harness.packets.clear()
+            data = b"x" * size
+            harness._send_sys_ex_message(data.decode(), 0x02)
+            expected = [(0xF0, 0x02, 1, *data, 0xF7)] if size <= 8 else [
+                (0xF0, 0x02, 1, 95 if i + 8 >= size else 36, *data[i:i + 8], 0xF7)
+                for i in range(0, size, 8)
+            ]
+            self.assertEqual(harness.packets, expected)
+
+    def test_live_dial_packets_are_lossless_and_delimiters_are_literal(self):
+        class Harness:
+            SYSEX_REMOTE_TO_APP = PROTOCOL_REGISTRY["TAP_SYSEX_REMOTE_TO_APP"]
+            SYSEX_OUTGOING_MAX_CHUNK_LENGTH = 240
+            _send_live_dial_value = extracted_method("_send_live_dial_value")
+            _send_chunked_binary_sys_ex_message = extracted_method("_send_chunked_binary_sys_ex_message")
+            _sanitize_sysex_text = staticmethod(str)
+            packets = []
+
+            def _send_tap_midi(self, message):
+                self.packets.append(message)
+
+        harness = Harness()
+        label = "-6.25 dB | 50% (A)" + chr(92)
+        for dial in range(8):
+            for value in [0, 1, 0.5, 64 / 127, 0.123456789, 1 / 3, 1e-12, 0.999999999, 32768 / 65535, 0.50000763]:
+                harness._send_live_dial_value(dial, value, label)
+                data = harness.packets.pop()
+                self.assertEqual(data[:3], (240, 40, 1))
+                self.assertEqual(data[-1], 247)
+                self.assertTrue(bytes(data[2:-1]).isascii())
+                self.assertEqual(data[3] & 7, dial)
+                tag = data[3] >> 3
+                if tag in (5, 7):
+                    decoded, length = int(tag == 7), 0
+                elif tag in (8, 9):
+                    decoded, length = data[4] / (100 if tag == 8 else 127), 1
+                elif tag == 6:
+                    raw = (data[4] << 14) | (data[5] << 7) | data[6]
+                    decoded, length = raw / 65535, 3
+                elif 12 <= tag <= 15:
+                    raw = ((tag & 3) << 14) | (data[4] << 7) | data[5]
+                    decoded, length = round(raw / 65535, 9), 2
+                elif tag == 10:
+                    bits = sum(byte << (7 * i) for i, byte in enumerate(reversed(data[4:13])))
+                    decoded, length = struct.unpack(">d", struct.pack(">Q", bits))[0], 9
+                else:
+                    self.assertLess(tag, 4)
+                    units = tag
+                    for byte in data[4:8]:
+                        units = (units << 7) | byte
+                    decoded, length = units / 1_000_000_000, 4
+                self.assertEqual(decoded, value)
+                self.assertEqual(bytes(data[4 + length:-1]).decode(), label)
+        for raw in range(1, 65535):
+            value = raw / 65535
+            harness._send_live_dial_value(7, value, "")
+            exact = harness.packets.pop()[3:-1]
+            if raw % 13107 == 0:  # 1/5, 2/5, 3/5, 4/5 have shorter exact hundredths.
+                self.assertEqual(exact, (71, round(value * 100)))
+            else:
+                self.assertEqual(exact, (55, raw >> 14, (raw >> 7) & 127, raw & 127))
+            rounded = round(value, 9)
+            harness._send_live_dial_value(7, rounded, "")
+            packed = harness.packets.pop()[3:-1]
+            if rounded == value:
+                self.assertEqual(packed, exact)
+            elif packed[0] >> 3 == 8:
+                self.assertEqual(packed[1] / 100, rounded)
+            else:
+                self.assertEqual(packed, (103 | ((raw >> 14) << 3), (raw >> 7) & 127, raw & 127))
+        for dial, value in [(-1, 0.5), (8, 1), (0, -1), (3, float("nan")), (4, 2)]:
+            harness._send_live_dial_value(dial, value, label)
+        self.assertEqual(harness.packets, [])
+        harness._send_live_dial_value(7, 0.5, "x" * 239)
+        self.assertEqual([message[3] for message in harness.packets], [36, 95])
+        self.assertEqual(bytes(harness.packets[0][4:-1] + harness.packets[1][4:-1]), bytes([71, 50]) + b"x" * 239)
+
+    def test_compact_metadata_preserves_escaped_boundaries_and_empty_slots(self):
+        class Harness:
+            _send_sys_ex_message = extracted_method("_send_sys_ex_message")
+            _split_escaped_sysex_fields = extracted_method("_split_escaped_sysex_fields")
+            _escape_parameter_field = extracted_method("_escape_parameter_field")
+            _sanitize_sysex_text = staticmethod(str)
+            SYSEX_OUTGOING_MAX_CHUNK_LENGTH = 240
+            packets = []
+
+            def _send_tap_midi(self, data):
+                self.packets.append(data)
+
+        constants = [node for node in tap_class_node().body if isinstance(node, ast.Assign)
+                     and node.targets[0].id in ("SYSEX_STRING_ESCAPE_CHAR", "SYSEX_STRING_ESCAPE_PAIRS",
+                         "SYSEX_STRING_RESERVED_SYMBOLS", "PARAMETER_FIELD_ESCAPE_TABLE", "UNMAPPED_PARAMETER_METADATA_ITEM")]
+        namespace = {}
+        exec(compile(ast.Module(body=constants, type_ignores=[]), str(SOURCE), "exec"), namespace)
+        for key in ("SYSEX_STRING_ESCAPE_CHAR", "PARAMETER_FIELD_ESCAPE_TABLE", "UNMAPPED_PARAMETER_METADATA_ITEM"):
+            setattr(Harness, key, namespace[key])
+        harness = Harness()
+        plain = "-3.4 dB (A) 50% / 1:2 _ $"
+        self.assertEqual(harness._escape_parameter_field(plain), plain)
+        sep = chr(92)
+        field = harness._escape_parameter_field("Left,Right|A;B" + sep)
+        self.assertEqual(field, "Left" + sep + ",Right" + sep + "|A" + sep + ";B" + sep * 2)
+        rows = [harness.UNMAPPED_PARAMETER_METADATA_ITEM] * 8
+        harness._send_sys_ex_message(",".join(rows), 0x7D)
+        self.assertEqual(harness.packets.pop(), (240, 125, 1, *b",,,,,,,", 247))
+        rows[2] = field + "|0|1|0|0|0|"
+        harness._send_sys_ex_message(",".join(rows), 0x7D)
+        self.assertEqual(bytes(harness.packets.pop()[3:-1]).decode(), ",," + rows[2] + ",,,,,")
 
     def test_inactive_meter_expiry_repairs_a_missed_zero_without_clearing_a_tail(self):
         class Harness:
@@ -1382,6 +1704,23 @@ class TransportTests(unittest.TestCase):
             {"9": 1},
         )
 
+    def test_direct_sysex_fast_path_does_not_read_clock_without_partial_chunks(self):
+        class FailingClock:
+            @staticmethod
+            def monotonic():
+                raise AssertionError("direct SysEx should not read the chunk clock")
+
+        harness = SysExHarness()
+        globals_map = SysExHarness.handle_sysex.__globals__
+        previous_time = globals_map["time"]
+        globals_map["time"] = FailingClock
+        try:
+            harness.handle_sysex([0xF0, 9, 1, 0xF7])
+        finally:
+            globals_map["time"] = previous_time
+
+        self.assertEqual(harness.received, [[0xF0, 9, 1, 0xF7]])
+
     def test_incoming_diagnostics_count_accepted_physical_chunks_not_reconstruction(self):
         class Harness:
             SYSEX_APP_TO_REMOTE = PROTOCOL_REGISTRY["TAP_SYSEX_APP_TO_REMOTE"]
@@ -1426,6 +1765,35 @@ class TransportTests(unittest.TestCase):
         self.assertFalse(any(harness.currently_playing_notes))
         self.assertEqual(harness.current_clip_notes, [])
         self.assertEqual(harness.last_playing_position, 0.0)
+
+    def test_playing_note_feedback_scans_once_and_keeps_event_order(self):
+        harness = PlayingNoteFeedbackHarness()
+        self.assertEqual(
+            harness._playing_note_feedback_changes([(36, 1.0, 1.5), (36, 1.1, 1.5)], 1.1),
+            ([], [36, 36]),
+        )
+        for pitch in (36, 42, 64, 90):
+            harness.currently_playing_notes[pitch] = True
+        harness.last_playing_position = 1.0
+
+        # A single-use iterator catches repeated scans. The attack interval
+        # includes both edges, and each pitch may have multiple note starts.
+        stopped, started = harness._playing_note_feedback_changes(iter([
+            (90, 0.0, 1.5),
+            (36, 0.5, 1.1),
+            (42, 2.0, 4.0),
+            (64, 1.0, 1.25),
+            (36, 1.05, 2.0),
+            (64, 1.1, 2.0),
+        ]), 1.1)
+        self.assertEqual(stopped, [36, 42])
+        self.assertEqual(started, [64, 36, 64])
+
+    def test_note_ids_use_five_little_endian_seven_bit_bytes(self):
+        encode = extracted_method("_to_5_7bit_bytes")
+        for value in (0, 127, 128, 16384, 0x1FFFFFFF, (1 << 35) - 1):
+            expected = [(value >> shift) & 0x7F for shift in range(0, 35, 7)]
+            self.assertEqual(encode(self, value), expected)
 
     def test_idle_clip_status_flushes_stale_playing_note_feedback(self):
         stopped_slot = type("Slot", (), {"has_clip": True, "is_playing": False})()
@@ -6917,8 +7285,15 @@ class TransportTests(unittest.TestCase):
             def _decoupled_automation_info(self, _clip):
                 return None
 
-            def _mutator_allows_source_note_time(self, _clip, _time):
-                return True
+            _mutator_allows_source_note_time = extracted_method("_mutator_allows_source_note_time")
+            _folded_note_time = extracted_method("_folded_note_time")
+            _positive_mod = extracted_method("_positive_mod")
+            source_range = None
+            source_range_reads = 0
+
+            def _mutator_source_note_range(self, _clip):
+                self.source_range_reads += 1
+                return self.source_range
 
             def _invalidate_selected_clip(self, *fields, **options):
                 self.invalidations.append((fields, options))
@@ -6948,8 +7323,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(clip.applied, (note,))
         self.assertEqual(harness.invalidations, [(("notes",), {"immediate": True})])
 
-        # A multi-note resize uses one chunk per changed note. Live must see
-        # both final lengths in a single apply, only after the final chunk.
+        # Live must see both lengths in one apply after the final chunk,
+        # regardless of the number of records packed in each chunk.
         second = Note()
         second.note_id = 0x123424
         clip.notes = (note, second)
@@ -6962,6 +7337,68 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(clip.applied, (note, second))
         self.assertEqual((note.duration, second.duration), (0.875, 1.25))
         self.assertEqual(len(harness.invalidations), 2)
+
+        # One packed final, with $ and _ as ID bytes and an unknown ID.
+        # Keep the original objects, untouched notes, and incoming edit order.
+        third = Note()
+        third.note_id = 800
+        third.start_time = 3
+        clip.notes = (third, note, second)
+        record[9:12] = magnitude(1000)
+        unknown = five_byte(700) + record[5:]
+        harness.source_range_reads = 0
+        harness.handle_sysex(tuple([0xF0, 16, 95] + second_record + unknown + record + [0xF7]))
+        self.assertEqual(clip.applied, clip.notes)
+        self.assertEqual((note.duration, second.duration, third.duration), (1.0, 1.25, 0.25))
+        self.assertEqual(harness.source_range_reads, 1)
+        self.assertEqual(len(harness.invalidations), 3)
+
+        harness.source_range = (0, 2)
+        locked = five_byte(third.note_id) + record[5:]
+        forbidden_destination = record[:6] + magnitude(2500) + record[9:]
+        harness.handle_sysex([0xF0, 16, 95] + locked + forbidden_destination + [0xF7])
+        self.assertEqual(len(harness.invalidations), 3)
+        self.assertEqual((note.start_time, third.start_time), (0.5, 3))
+
+        clip.remove_notes_by_id = lambda ids: setattr(clip, "removed", tuple(ids))
+        ids = [second.note_id, 700, third.note_id, note.note_id]
+        remove = [byte for value in ids for byte in five_byte(value)]
+        harness.handle_sysex([0xF0, 15, 95] + remove + [0xF7])
+        self.assertEqual(clip.removed, (second.note_id, note.note_id))
+        self.assertEqual(len(harness.invalidations), 4)
+
+        # A decoupled clip deletes all pitch-matched repetitions within
+        # half a millisecond of a requested folded start, in Live order.
+        harness._decoupled_automation_info = lambda _: {
+            "note_start": 0.0, "note_length": 2.0, "physical_length": 6.0
+        }
+        third.pitch = note.pitch
+        third.start_time = 2.50049
+        harness.handle_sysex([0xF0, 15, 95] + five_byte(note.note_id) + [0xF7])
+        self.assertEqual(clip.removed, (third.note_id, note.note_id))
+        third.start_time = 2.50051
+        harness.handle_sysex([0xF0, 15, 95] + five_byte(note.note_id) + [0xF7])
+        self.assertEqual(clip.removed, (note.note_id,))
+
+    def test_packed_note_chunks_reconstruct_complete_records_in_order(self):
+        for manufacturer, width in ((14, 11), (15, 5), (16, 16)):
+            capacity = 48 // width
+            for count in (1, capacity, capacity + 1, capacity * 2, 2048):
+                harness = SysExHarness()
+                harness.SYSEX_CHUNK_MAX_ASSEMBLED_BYTES = 524288
+                records = [
+                    [36 if i % 2 == 0 else 95] + [i % 128] * (width - 1)
+                    for i in range(count)
+                ]
+                for start in range(0, count, capacity):
+                    data = [byte for record in records[start:start + capacity] for byte in record]
+                    marker = 95 if start + capacity >= count else 36
+                    self.assertLessEqual(len(data), 48)
+                    self.assertEqual(harness.received, [])
+                    harness.handle_sysex(tuple([0xF0, manufacturer, marker] + data + [0xF7]))
+                self.assertEqual(harness.received, [
+                    [0xF0, manufacturer] + [byte for record in records for byte in record] + [0xF7]
+                ])
 
     def test_unrelated_non_chunked_message_does_not_cancel_active_stream(self):
         harness = SysExHarness()
@@ -6994,6 +7431,123 @@ class TransportTests(unittest.TestCase):
             and any(isinstance(target, ast.Name) and target.id == "SYSEX_OUTGOING_MAX_CHUNK_LENGTH" for target in node.targets)
         )
         self.assertEqual(ast.literal_eval(assignment.value), 240)
+
+    def test_visual_feedback_reads_each_clip_once_and_keeps_time_units(self):
+        from types import SimpleNamespace as Item
+
+        class Harness:
+            _session_clip_motion = extracted_method("_session_clip_motion")
+            _visible_clip_position_bytes = extracted_method("_visible_clip_position_bytes")
+            _positive_mod = extracted_method("_positive_mod")
+            _clip_position_feedback_track_indexes = (0, 1, 2)
+            reads = 0
+
+            def song(self):
+                return song
+
+            def _decoupled_automation_info(self, clip):
+                self.reads += 1
+                return getattr(clip, "info", None)
+
+        midi = Item(looping=True, loop_start=2, loop_end=6, playing_position=4, is_audio_clip=False)
+        audio = Item(looping=False, start_marker=1, end_marker=5, playing_position=2,
+                     is_audio_clip=True, warping=False)
+        folded = Item(looping=True, info={"note_length": 2, "note_start": 1},
+                      playing_position=6, is_audio_clip=True, warping=True)
+        song = Item(tempo=120, tracks=[
+            Item(playing_slot_index=0, clip_slots=[Item(has_clip=True, clip=clip)])
+            for clip in (midi, audio, folded)
+        ])
+        harness = Harness()
+        self.assertEqual(harness._visible_clip_position_bytes(), (3, [
+            0, 64, 0, 64, 8, 39,
+            1, 0, 0, 32, 68, 19,
+            2, 64, 0, 64, 16, 78,
+        ]))
+        self.assertEqual(harness.reads, 3)
+        midi.loop_end = 10
+        song.tempo = 60
+        self.assertEqual(harness._session_clip_motion(midi, True, song), (0.25, 0.125))
+        del midi.playing_position
+        self.assertEqual(harness._session_clip_motion(midi, True, song), (0.0, 0.125))
+        del audio.warping
+        self.assertEqual(harness._session_clip_motion(audio, False, song), (0.25, 0.0))
+
+    def test_visual_frames_preserve_high_scene_and_velocity_bits(self):
+        class Harness:
+            _visible_clip_position_bytes = extracted_method("_visible_clip_position_bytes")
+            _send_visual_feedback_frame = extracted_method("_send_visual_feedback_frame")
+            _clip_position_feedback_enabled = True
+            _clip_position_feedback_track_indexes = (0,)
+            _last_visual_feedback_payload = None
+            packets = []
+            playing = True
+            velocity = 0.0
+
+            def song(self):
+                return self
+
+            def _song_is_playing(self):
+                return self.playing
+
+            def _session_clip_motion(self, clip, looping, song):
+                return 1.0, self.velocity
+
+            def _send_binary_sys_ex_message(self, payload, route):
+                self.packets.append((route, payload))
+
+        class Track:
+            looping = True
+            has_clip = True
+            playing_slot_index = 0
+
+        harness, track = Harness(), Track()
+        track.clip = track
+        track.clip_slots = [track] * 16384
+        harness.tracks = [track]
+        for scene, expected in [(15, [79]), (16, [80, 1]), (1023, [95, 63]),
+                                (1024, [80, 64, 1]), (16383, [95, 127, 15])]:
+            track.playing_slot_index = scene
+            self.assertEqual(harness._visible_clip_position_bytes(), (1, [0] + expected + [127, 127, 0, 0]))
+        harness.velocity = 209.7151
+        harness._send_visual_feedback_frame()
+        harness._send_visual_feedback_frame()
+        self.assertEqual(harness.packets, [(0x49, (68, 1, 0, 127, 127, 15, 127, 127, 127, 127, 127))])
+        harness.playing = False
+        track.playing_slot_index = -1
+        harness._send_visual_feedback_frame()
+        self.assertEqual(harness.packets[-1], (0x49, (4, 0)))
+
+    def test_ascii_sysex_names_still_normalize_whitespace_and_keep_brackets(self):
+        class Harness:
+            _sanitize_sysex_text = extracted_method("_sanitize_sysex_text")
+            SYSEX_MULTI_SPACE_RE = re.compile(r'\s{2,}')
+
+        self.assertEqual(Harness()._sanitize_sysex_text("   Piano (B)  [dry]\t\t1  "), "Piano (B) [dry] 1")
+
+    def test_binary_packets_validate_before_sending_any_chunks(self):
+        class Harness:
+            SYSEX_OUTGOING_MAX_CHUNK_LENGTH = 4
+            _send_binary_sys_ex_message = extracted_method("_send_binary_sys_ex_message")
+            _send_chunked_binary_sys_ex_message = extracted_method("_send_chunked_binary_sys_ex_message")
+            messages = []
+
+            def _send_tap_midi(self, message):
+                self.messages.append(message)
+
+        harness = Harness()
+        for byte in [-1, 128, 256, 1.5]:
+            payload = [1, 2, 3, 4, byte]
+            harness._send_binary_sys_ex_message(payload, 0x49)
+            harness._send_chunked_binary_sys_ex_message(payload, 0x0E)
+        self.assertEqual(harness.messages, [])
+        harness._send_chunked_binary_sys_ex_message([], 0x0E)
+        harness._send_chunked_binary_sys_ex_message(range(8), 0x0E)
+        self.assertEqual(harness.messages, [
+            (0xF0, 0x0E, 1, ord("!"), 0xF7),
+            (0xF0, 0x0E, 1, ord("$"), 0, 1, 2, 3, 0xF7),
+            (0xF0, 0x0E, 1, ord("_"), 4, 5, 6, 7, 0xF7),
+        ])
 
     def test_large_binary_metadata_uses_bounded_ordered_chunks(self):
         class Harness:
@@ -8521,7 +9075,7 @@ class TransportTests(unittest.TestCase):
 
 
 class MutatorPatternTests(unittest.TestCase):
-    _mutator_pattern_roles = staticmethod(extracted_method("_mutator_pattern_roles"))
+    _mutator_pattern_roles = extracted_method("_mutator_pattern_roles")
 
     def test_repeated_a_and_b_prime_patterns_use_the_expected_sections(self):
         expected = {

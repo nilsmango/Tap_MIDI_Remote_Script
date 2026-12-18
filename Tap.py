@@ -62,7 +62,7 @@ import time
 from types import MappingProxyType
 
 
-secret_version_number = 61
+secret_version_number = 62
 
 
 mixer, transport = None, None
@@ -73,7 +73,13 @@ swing_amount_value = 0.0
 
 class Tap(ControlSurface):
     SYSEX_STRING_ESCAPE_CHAR = "\\"
-    SYSEX_STRING_RESERVED_SYMBOLS = (",", "|", ";", "^", "-", "%", ":", "/", "<", "*", "$", "_", "&", "(", ")", "\\")
+    # Escape the backslash first so inserted escapes are never escaped again.
+    SYSEX_STRING_RESERVED_SYMBOLS = ("\\", ",", "|", ";", "^", "-", "%", ":", "/", "<", "*", "$", "_", "&", "(", ")")
+    SYSEX_STRING_ESCAPE_PAIRS = tuple((symbol, "\\" + symbol) for symbol in SYSEX_STRING_RESERVED_SYMBOLS)
+    SYSEX_STRING_ESCAPE_TABLE = str.maketrans(dict(SYSEX_STRING_ESCAPE_PAIRS))
+    PARAMETER_FIELD_ESCAPE_TABLE = str.maketrans({
+        symbol: replacement for symbol, replacement in SYSEX_STRING_ESCAPE_PAIRS if symbol in (",", "|", ";", chr(92))
+    })
     MUTATOR_GENERATION_COOLDOWN_SECONDS = 1.25
     FOLLOW_ACTION_NAME_MARKER_RE = re.compile(r"\s*\[TapFA:v1\|([^\]]*)\]")
     DECOUPLED_AUTOMATION_NAME_MARKER_RE = re.compile(r"\s*\[TapAuto:v2\|([^\]]*)\]")
@@ -582,7 +588,9 @@ class Tap(ControlSurface):
         for index in range(8):
             control = EncoderElement(MIDI_CC_TYPE, 8, 72 + index, Live.MidiMap.MapMode.absolute)
             control.name = 'Ctrl_' + str(index)
-            control.add_value_listener(lambda value, control=control: self._on_device_control_value(value, control))
+            control.add_value_listener(
+                lambda value, index=index, control=control: self._on_device_control_value(value, index, control)
+            )
             self._device_controls.append(control)
         
         nav_left_button = ButtonElement(1, MIDI_CC_TYPE, 0, 33)
@@ -803,16 +811,16 @@ class Tap(ControlSurface):
         if parameter and not items:
             normalized = self._parameter_normalized_value(parameter)
             self.send_cc(72 + control_index, 8, int(round(normalized * 127)))
-            self._send_sys_ex_message('{}|{}|{}'.format(control_index, normalized, self._escape_sysex_string(self._parameter_display_value(parameter))), 0x28)
+            self._send_live_dial_value(control_index, normalized, self._parameter_display_value(parameter))
             return
         if not items:
             return
         index = max(0, min(len(items) - 1, self._wavetable_virtual_index(spec)))
         normalized = float(index) / float(max(1, len(items) - 1))
-        display = self._escape_sysex_string(str(items[index]))
+        display = str(items[index])
         cc_value = int(round(normalized * 127))
         self.send_cc(72 + control_index, 8, cc_value)
-        self._send_sys_ex_message('{}|{}|{}'.format(control_index, normalized, display), 0x28)
+        self._send_live_dial_value(control_index, normalized, display)
 
     def _send_wavetable_virtual_feedback_all(self):
         for control_index in range(len(self._active_wavetable_virtual_specs())):
@@ -1065,10 +1073,10 @@ class Tap(ControlSurface):
                     automatable = self._parameter_is_automatable(parameter)
                     metadata.append('{}|{}|{}|{}|{}|{}||{}|{}'.format(
                         self._parameter_metadata_name(self._escape_sysex_string(spec['name']), automatable),
-                        self._escape_sysex_string(min_value), self._escape_sysex_string(max_value),
-                        self._escape_sysex_string(default_display),
-                        default_normalized, self._escape_sysex_string(quarter_display),
-                        self._escape_sysex_string(self._parameter_display_value(parameter)),
+                        self._escape_parameter_field(min_value), self._escape_parameter_field(max_value),
+                        self._escape_parameter_field(default_display),
+                        default_normalized, self._escape_parameter_field(quarter_display),
+                        self._escape_parameter_field(self._parameter_display_value(parameter)),
                         self._parameter_normalized_value(parameter)))
                     continue
                 except Exception:
@@ -1081,12 +1089,12 @@ class Tap(ControlSurface):
             normalized = float(index) / float(max(1, len(items) - 1))
             metadata.append('{}|{}|{}|{}|0.0|{}|{}|{}|{}'.format(
                 self._parameter_metadata_name(self._escape_sysex_string(spec['name']), False),
-                self._escape_sysex_string(str(items[0])),
-                self._escape_sysex_string(str(items[-1])),
-                self._escape_sysex_string(str(items[0])),
-                self._escape_sysex_string(str(items[min(len(items) - 1, int(round((len(items) - 1) * 32 / 127.0)))])),
-                ';'.join(self._escape_sysex_string(str(item)) for item in items),
-                self._escape_sysex_string(str(items[index])),
+                self._escape_parameter_field(str(items[0])),
+                self._escape_parameter_field(str(items[-1])),
+                self._escape_parameter_field(str(items[0])),
+                self._escape_parameter_field(str(items[min(len(items) - 1, int(round((len(items) - 1) * 32 / 127.0)))])),
+                ';'.join(self._escape_parameter_field(str(item)) for item in items),
+                self._escape_parameter_field(str(items[index])),
                 normalized,
             ))
         metadata.extend([self.UNMAPPED_PARAMETER_METADATA_ITEM] * (8 - len(metadata)))
@@ -1094,12 +1102,7 @@ class Tap(ControlSurface):
 
     def _parameter_normalized_value(self, device_param):
         try:
-            if not device_param or not hasattr(device_param, 'value') or not hasattr(device_param, 'min') or not hasattr(device_param, 'max'):
-                return 0.0
-            return self._parameter_normalized_value_from_raw(
-                device_param,
-                device_param.value
-            )
+            return self._parameter_normalized_value_from_raw(device_param, device_param.value)
         except Exception:
             return 0.0
 
@@ -1114,10 +1117,12 @@ class Tap(ControlSurface):
         except Exception:
             return 0.0
 
-    def _parameter_display_value(self, device_param):
+    def _parameter_display_value(self, device_param, raw_value=None):
         try:
-            if device_param and hasattr(device_param, 'str_for_value') and hasattr(device_param, 'value'):
-                return self._format_display_value_numbers(device_param.str_for_value(device_param.value).replace('∞', 'Inf'))
+            if raw_value is None:
+                raw_value = device_param.value
+            display = device_param.str_for_value(raw_value)
+            return self._format_display_value_numbers(display.replace('∞', 'Inf'))
         except Exception:
             pass
         try:
@@ -1126,10 +1131,9 @@ class Tap(ControlSurface):
                 return self._format_display_value_numbers(str(display_value).replace('∞', 'Inf'))
         except Exception:
             pass
-        try:
-            return self._format_display_value_numbers(str(device_param.value).replace('∞', 'Inf'))
-        except Exception:
+        if raw_value is None:
             return ""
+        return self._format_display_value_numbers(str(raw_value).replace('∞', 'Inf'))
 
     def _parameter_value_items(self, device_param):
         if not getattr(device_param, 'is_quantized', False):
@@ -1147,6 +1151,9 @@ class Tap(ControlSurface):
         return bool(getattr(device_param, 'is_quantized', False) or self._parameter_value_items(device_param))
 
     def _format_display_value_numbers(self, display_value):
+        if isinstance(display_value, str) and '.' not in display_value:
+            return display_value
+
         def format_match(match):
             integer_part = match.group(1)
             fractional_part = match.group(2)
@@ -1164,17 +1171,24 @@ class Tap(ControlSurface):
         except Exception:
             return display_value
 
-    def _parameter_target_value_from_normalized(self, device_param, normalized):
+    def _parameter_target_value_from_normalized(self, device_param, normalized, skip_fixed=False):
         min_val = device_param.min
         max_val = device_param.max
         if max_val == min_val:
-            return min_val
+            return None if skip_fixed else min_val
 
         normalized = max(0.0, min(1.0, float(normalized)))
 
         quantized_without_items = False
-        if self._parameter_is_quantized(device_param):
-            item_count = len(self._parameter_value_items(device_param))
+        # A gesture only needs the step count, never the option labels.
+        quantized = getattr(device_param, 'is_quantized', False)
+        item_count = 0
+        try:
+            if quantized or self._parameter_is_tap_virtual(device_param):
+                item_count = len(device_param.value_items)
+        except Exception:
+            pass
+        if quantized or item_count:
             if item_count > 1:
                 item_index = int(math.floor(normalized * (item_count - 1) + 0.5))
                 normalized = float(item_index) / float(item_count - 1)
@@ -1225,52 +1239,87 @@ class Tap(ControlSurface):
 
         self._send_parameter_feedback(control_index, device_param, send_cc=False, force_display=True)
 
-    def _send_parameter_display_value(self, control_index, device_param, force=False, throttle=False):
-        if not device_param or not liveobj_valid(device_param):
+    def _send_live_dial_value(self, control_index, normalized, display):
+        # Mirrors TapDeviceParameterFeedback. Dial in low three bits, tag in
+        # the high four. The entire remainder after the number is raw ASCII.
+        # Tags 4 and 11 contain chunk markers and are never sent directly.
+        if not 0 <= control_index < 8 or not 0.0 <= normalized <= 1.0:
             return
+        if normalized == 0 or normalized == 1:
+            number = (((5 if normalized == 0 else 7) << 3) | control_index,)
+        else:
+            units = int(normalized * 1_000_000_000 + 0.5)
+            raw = int(normalized * 65535 + 0.5)
+            if units / 1_000_000_000 == normalized:
+                if units % 10_000_000 == 0:
+                    number = (0x40 | control_index, units // 10_000_000)
+                elif units == (raw * 1_000_000_000 + 32767) // 65535:
+                    # A 16-bit position rounded to nine places by Live feedback.
+                    number = (0x60 | ((raw >> 14) << 3) | control_index, (raw >> 7) & 127, raw & 127)
+                else:
+                    number = (
+                        ((units >> 28) << 3) | control_index,
+                        (units >> 21) & 127, (units >> 14) & 127, (units >> 7) & 127, units & 127
+                    )
+            elif raw / 65535 == normalized:
+                # The exact fraction is distinct from the rounded reading.
+                number = (0x30 | control_index, raw >> 14, (raw >> 7) & 127, raw & 127)
+            else:
+                cc = int(normalized * 127 + 0.5)
+                if cc / 127 == normalized:
+                    number = (0x48 | control_index, cc)
+                else:
+                    # Preserve all 63 non-sign bits for nondecimal values.
+                    bits = struct.unpack(">Q", struct.pack(">d", normalized))[0]
+                    number = (0x50 | control_index,) + tuple((bits >> shift) & 127 for shift in range(56, -1, -7))
+        label = self._sanitize_sysex_text(display).encode("ascii")
+        count = len(number) + len(label)
+        if count <= self.SYSEX_OUTGOING_MAX_CHUNK_LENGTH:
+            self._send_tap_midi((0xF0, 0x28, 1, *number, *label, 0xF7))
+        elif count <= self.SYSEX_REMOTE_TO_APP[0x28].maximum_assembled_bytes:
+            self._send_chunked_binary_sys_ex_message(bytes(number) + label, 0x28)
 
-        now = time.time()
-        if throttle and not force:
-            last_sent_at = self._last_parameter_display_feedback_times.get(control_index, 0.0)
-            if now - last_sent_at < self.PARAMETER_DISPLAY_FEEDBACK_INTERVAL:
-                return
-
-        display_value = self._parameter_display_value(device_param)
-        normalized_value = round(self._parameter_normalized_value(device_param), 9)
-
-        if (not force and
-            self._last_sent_parameter_displays.get(control_index) == display_value and
-            self._last_sent_parameter_normalized_values.get(control_index) == normalized_value):
-            return
-
-        payload = "{}|{}|{}".format(
-            control_index,
-            normalized_value,
-            self._escape_sysex_string(display_value)
+    def _send_parameter_feedback(
+            self, control_index, device_param, send_cc=False, force_display=False,
+            throttle_display=False, initialize_cc=False):
+        now = time.monotonic()
+        throttled = (
+            throttle_display and not force_display
+            and now - self._last_parameter_display_feedback_times.get(control_index, 0.0)
+            < self.PARAMETER_DISPLAY_FEEDBACK_INTERVAL
         )
-        self._send_sys_ex_message(payload, 0x28)
-        self._last_sent_parameter_displays[control_index] = display_value
-        self._last_sent_parameter_normalized_values[control_index] = normalized_value
-        self._last_parameter_display_feedback_times[control_index] = now
-
-    def _send_parameter_feedback(self, control_index, device_param, send_cc=False, force_display=False, throttle_display=False):
-        if not device_param or not liveobj_valid(device_param):
+        # A display-only tick inside the existing throttle cannot send anything.
+        # Every actual send still validates the live mapping, including releases.
+        if throttled and not send_cc:
             return
         if not self._is_current_parameter_for_control(control_index, device_param):
             return
 
-        if send_cc:
-            cc_value = self._parameter_value_to_cc(device_param)
+        try:
+            raw_value = device_param.value
+        except Exception:
+            return
+        normalized = self._parameter_normalized_value_from_raw(device_param, raw_value)
+        if send_cc or initialize_cc:
+            cc_value = int(round(normalized * 127))
             if self._last_sent_parameter_cc_values.get(control_index) != cc_value:
-                self.send_cc(72 + control_index, 8, cc_value)
+                if send_cc:
+                    self.send_cc(72 + control_index, 8, cc_value)
                 self._last_sent_parameter_cc_values[control_index] = cc_value
+        if throttled:
+            return
 
-        self._send_parameter_display_value(
-            control_index,
-            device_param,
-            force=force_display,
-            throttle=throttle_display
-        )
+        display_value = self._parameter_display_value(device_param, raw_value)
+        normalized_value = round(normalized, 9)
+        if (not force_display and
+            self._last_sent_parameter_displays.get(control_index) == display_value and
+            self._last_sent_parameter_normalized_values.get(control_index) == normalized_value):
+            return
+
+        self._send_live_dial_value(control_index, normalized_value, display_value)
+        self._last_sent_parameter_displays[control_index] = display_value
+        self._last_sent_parameter_normalized_values[control_index] = normalized_value
+        self._last_parameter_display_feedback_times[control_index] = now
 
     def _select_parameter_if_possible(self, mapped_parameter):
         try:
@@ -1578,32 +1627,30 @@ class Tap(ControlSurface):
             if len(key) >= 1 and key[0] == clip_identity:
                 self._automation_authored_steps.pop(key, None)
 
-    def _on_device_control_value(self, value, control):
+    def _on_device_control_value(self, value, control_index, control):
         try:
-            control_index = self._device_controls.index(control) if hasattr(self, '_device_controls') and control in self._device_controls else -1
-            if control_index >= 0 and self._set_track_midi_control_value_for_control(control_index, value=value):
+            # The registration owns this index. Ignore callbacks from an old
+            # binding if the device controls have since been replaced.
+            if (control_index >= len(self._device_controls)
+                    or self._device_controls[control_index] is not control):
                 return
-            if control_index >= 0 and self._set_simpler_action_normalized(control_index, float(value) / 127.0):
+            if self._set_track_midi_control_value_for_control(control_index, value=value):
                 return
-            if control_index >= 0 and self._set_simpler_virtual_normalized(control_index, float(value) / 127.0):
-                return
-            if control_index >= 0 and self._set_wavetable_virtual_normalized(control_index, float(value) / 127.0):
+            normalized = float(value) / 127.0
+            if (self._set_simpler_action_normalized(control_index, normalized)
+                    or self._set_simpler_virtual_normalized(control_index, normalized)
+                    or self._set_wavetable_virtual_normalized(control_index, normalized)):
                 return
 
-            if control_index >= 0:
-                virtual_parameter = self._current_bank_parameter_for_control(self._selected_device(), control_index)
-                if self._parameter_is_tap_virtual(virtual_parameter):
-                    target_value = self._parameter_target_value_from_normalized(
-                        virtual_parameter, float(value) / 127.0
-                    )
-                    if virtual_parameter.value != target_value:
-                        virtual_parameter.value = target_value
-                    self._send_parameter_feedback(
-                        control_index, virtual_parameter, send_cc=False, force_display=True
-                    )
-                    return
+            virtual_parameter = self._current_bank_parameter_for_control(self._selected_device(), control_index)
+            if self._parameter_is_tap_virtual(virtual_parameter):
+                target_value = self._parameter_target_value_from_normalized(virtual_parameter, normalized)
+                if virtual_parameter.value != target_value:
+                    virtual_parameter.value = target_value
+                self._send_parameter_feedback(control_index, virtual_parameter, force_display=True)
+                return
 
-            mapped_parameter = self._current_connected_parameter_for_control(control_index) if control_index >= 0 else None
+            mapped_parameter = self._current_connected_parameter_for_control(control_index)
             self._remove_parameter_from_smooth_macro_randomize(mapped_parameter)
             if self._consume_remove_automation_request(mapped_parameter):
                 return
@@ -1635,16 +1682,27 @@ class Tap(ControlSurface):
 
     def _set_device_control_high_resolution(self, message):
         try:
-            if len(message) < 7:
+            # MIDIModule.deviceDialPacket. One header for a step. Otherwise
+            # phase:2, dial:3, high value:2, followed by two 7-bit groups.
+            if (len(message) not in (4, 6) or message[0] != 0xF0 or message[1] != 0x27
+                    or message[-1] != 0xF7):
                 return
-
-            control_index = int(message[2])
-            gesture_state = int(message[3])
-            if (control_index < 0 or not hasattr(self, '_device_controls') or
-                    control_index >= len(self._device_controls) or gesture_state not in (0, 1, 2, 3, 4)):
+            header = message[2]
+            if len(message) == 4:
+                if not 0x60 <= header <= 0x67:
+                    return
+                control_index = header & 7
+                gesture_state = 3
+                raw_value = 0
+            else:
+                middle, low = message[3], message[4]
+                if not (0 <= header < 128 and 0 <= middle < 128 and 0 <= low < 128):
+                    return
+                control_index = (header >> 2) & 7
+                gesture_state = (0, 1, 2, 4)[header >> 5]
+                raw_value = ((header & 3) << 14) | (middle << 7) | low
+            if control_index >= len(self._device_controls):
                 return
-            raw_value = ((int(message[4]) & 0x7F) << 14) | ((int(message[5]) & 0x7F) << 7) | (int(message[6]) & 0x7F)
-            raw_value = max(0, min(65535, raw_value))
 
             if gesture_state == 4:
                 track = self.song().view.selected_track
@@ -1762,12 +1820,10 @@ class Tap(ControlSurface):
                         mapped_parameter.begin_gesture()
                     self._active_high_resolution_gestures.add(control_index)
 
-                if mapped_parameter.max == mapped_parameter.min:
-                    return
-
-                normalized = float(raw_value) / 65535.0
-                target_value = self._parameter_target_value_from_normalized(mapped_parameter, normalized)
-                if mapped_parameter.value != target_value:
+                target_value = self._parameter_target_value_from_normalized(
+                    mapped_parameter, float(raw_value) / 65535.0, skip_fixed=True
+                )
+                if target_value is not None and mapped_parameter.value != target_value:
                     mapped_parameter.value = target_value
 
             if gesture_state == 2 and control_index in self._active_high_resolution_gestures:
@@ -2614,10 +2670,7 @@ class Tap(ControlSurface):
 
         self.send_cc(72 + control_index, 8, cc_value)
         self._last_sent_parameter_cc_values[control_index] = cc_value
-        self._send_sys_ex_message(
-            "{}|{}|{}".format(control_index, normalized, self._escape_sysex_string(display_value)),
-            0x28
-        )
+        self._send_live_dial_value(control_index, normalized, display_value)
 
     def _send_track_local_control_state(self, track=None):
         try:
@@ -2740,7 +2793,7 @@ class Tap(ControlSurface):
             default_val_str = min_val_str
 
         parameter_value_items = self._parameter_value_items(parameter)
-        value_items = ';'.join(self._escape_sysex_string(item) for item in parameter_value_items)
+        value_items = ';'.join(self._escape_parameter_field(item) for item in parameter_value_items)
         if parameter_value_items and self._parameter_is_tap_virtual(parameter):
             min_val_str = parameter_value_items[0]
             max_val_str = parameter_value_items[-1]
@@ -2751,13 +2804,13 @@ class Tap(ControlSurface):
 
         fields = [
             name.strip(),
-            self._escape_sysex_string(str(min_val_str).strip()),
-            self._escape_sysex_string(str(max_val_str).strip()),
-            self._escape_sysex_string(str(default_val_str).strip()),
+            self._escape_parameter_field(str(min_val_str).strip()),
+            self._escape_parameter_field(str(max_val_str).strip()),
+            self._escape_parameter_field(str(default_val_str).strip()),
             str(raw_default_value).strip(),
-            self._escape_sysex_string(str(quarter_str).strip()),
+            self._escape_parameter_field(str(quarter_str).strip()),
             value_items.strip(),
-            self._escape_sysex_string(self._parameter_display_value(parameter)),
+            self._escape_parameter_field(self._parameter_display_value(parameter)),
             str(self._parameter_normalized_value(parameter)),
         ]
         return "|".join(fields)
@@ -2821,6 +2874,10 @@ class Tap(ControlSurface):
 
     def _sanitize_sysex_text(self, value):
         sanitized_value = str(value)
+        # Symbol substitution and non-ASCII bracket removal cannot change
+        # plain ASCII. Keep the same whitespace normalization for both paths.
+        if sanitized_value.isascii():
+            return self.SYSEX_MULTI_SPACE_RE.sub(' ', sanitized_value).strip()
         for symbol, replacement in self.SYSEX_TEXT_SYMBOL_REPLACEMENTS:
             sanitized_value = sanitized_value.replace(symbol, replacement)
 
@@ -2839,21 +2896,27 @@ class Tap(ControlSurface):
         return sanitized_value.strip()
 
     def _escape_sysex_string(self, value):
-        escaped_value = self._sanitize_sysex_text(value)
-        escaped_value = escaped_value.replace(
-            self.SYSEX_STRING_ESCAPE_CHAR,
-            self.SYSEX_STRING_ESCAPE_CHAR + self.SYSEX_STRING_ESCAPE_CHAR
-        )
-        for symbol in self.SYSEX_STRING_RESERVED_SYMBOLS:
-            if symbol == self.SYSEX_STRING_ESCAPE_CHAR:
-                continue
-            escaped_value = escaped_value.replace(symbol, self.SYSEX_STRING_ESCAPE_CHAR + symbol)
-        return escaped_value
+        text = self._sanitize_sysex_text(value)
+        # translate wins on short dial labels. For longer names with escapes,
+        # replace scans whole strings in C instead of mapping every character.
+        if len(text) <= 32:
+            return text.translate(self.SYSEX_STRING_ESCAPE_TABLE)
+        for symbol, replacement in self.SYSEX_STRING_ESCAPE_PAIRS:
+            text = text.replace(symbol, replacement)
+        return text
+
+    def _escape_parameter_field(self, value):
+        # Nested parameter metadata uses commas, pipes and semicolons.
+        # The leading name flags are still protected by _escape_sysex_string.
+        return self._sanitize_sysex_text(value).translate(self.PARAMETER_FIELD_ESCAPE_TABLE)
 
     def _unescape_sysex_string(self, value):
+        value = str(value)
+        if self.SYSEX_STRING_ESCAPE_CHAR not in value:
+            return value
         result = []
         escaping = False
-        for char in str(value):
+        for char in value:
             if escaping:
                 result.append(char)
                 escaping = False
@@ -2866,10 +2929,13 @@ class Tap(ControlSurface):
         return ''.join(result)
 
     def _split_escaped_sysex_fields(self, value, separator):
+        value = str(value)
+        if self.SYSEX_STRING_ESCAPE_CHAR not in value:
+            return value.split(separator)
         fields = []
         field_chars = []
         escaping = False
-        for char in str(value):
+        for char in value:
             if escaping:
                 field_chars.append(self.SYSEX_STRING_ESCAPE_CHAR)
                 field_chars.append(char)
@@ -2916,10 +2982,9 @@ class Tap(ControlSurface):
         try:
             if self._parameter_is_inactive(parameter):
                 return True
-            if (hasattr(parameter, 'state') and
-                    parameter.state == Live.DeviceParameter.ParameterState.disabled):
+            if getattr(parameter, 'state', None) == Live.DeviceParameter.ParameterState.disabled:
                 return False
-            if hasattr(parameter, 'is_enabled') and not parameter.is_enabled:
+            if not getattr(parameter, 'is_enabled', True):
                 return False
         except Exception:
             pass
@@ -3270,7 +3335,7 @@ class Tap(ControlSurface):
                         raw_default_value = device_param.min if hasattr(device_param, 'min') else 0.0
                     
                     parameter_value_items = self._parameter_value_items(device_param)
-                    value_items = ';'.join(self._escape_sysex_string(item) for item in parameter_value_items)
+                    value_items = ';'.join(self._escape_parameter_field(item) for item in parameter_value_items)
                     if parameter_value_items and self._parameter_is_tap_virtual(device_param, selected_device):
                         min_val_str = parameter_value_items[0]
                         max_val_str = parameter_value_items[-1]
@@ -3280,10 +3345,10 @@ class Tap(ControlSurface):
                         quarter_str = parameter_value_items[quarter_index]
 
                     default_raw_str = str(raw_default_value) if raw_default_value is not None else ""
-                    min_val_str = self._escape_sysex_string(min_val_str.strip())
-                    max_val_str = self._escape_sysex_string(max_val_str.strip())
-                    default_val_str = self._escape_sysex_string(default_val_str.strip())
-                    quarter_str = self._escape_sysex_string(quarter_str.strip())
+                    min_val_str = self._escape_parameter_field(min_val_str.strip())
+                    max_val_str = self._escape_parameter_field(max_val_str.strip())
+                    default_val_str = self._escape_parameter_field(default_val_str.strip())
+                    quarter_str = self._escape_parameter_field(quarter_str.strip())
                     name = self._parameter_metadata_name(
                         name.strip(),
                         self._parameter_is_automatable(device_param)
@@ -4256,7 +4321,7 @@ class Tap(ControlSurface):
             value_items = ''
             if getattr(parameter, 'is_quantized', False):
                 value_items = ';'.join(
-                    self._escape_sysex_string(item)
+                    self._escape_parameter_field(item)
                     for item in self._simpler_value_items(name, parameter)
                 )
             display_name = name
@@ -4270,11 +4335,11 @@ class Tap(ControlSurface):
             automatable = self._parameter_is_automatable(parameter)
             return '{}|{}|{}|{}|{}|{}|{}|{}|{}'.format(
                 self._parameter_metadata_name(self._escape_sysex_string(display_name), automatable),
-                self._escape_sysex_string(min_value),
-                self._escape_sysex_string(max_value),
-                self._escape_sysex_string(default_display),
+                self._escape_parameter_field(min_value),
+                self._escape_parameter_field(max_value),
+                self._escape_parameter_field(default_display),
                 default_normalized,
-                self._escape_sysex_string(quarter_display),
+                self._escape_parameter_field(quarter_display),
                 value_items,
                 self._escape_sysex_string(self._simpler_display_value(name, parameter)),
                 self._parameter_normalized_value(parameter),
@@ -4470,13 +4535,13 @@ class Tap(ControlSurface):
         quarter_index = int(round((len(items) - 1) * 32.0 / 127.0))
         return '{}|{}|{}|{}|{}|{}|{}|{}|{}|action'.format(
             self._parameter_metadata_name(self._escape_sysex_string(name), False),
-            self._escape_sysex_string(items[0]),
-            self._escape_sysex_string(items[-1]),
-            self._escape_sysex_string(items[0]),
+            self._escape_parameter_field(items[0]),
+            self._escape_parameter_field(items[-1]),
+            self._escape_parameter_field(items[0]),
             0.0,
-            self._escape_sysex_string(items[quarter_index]),
-            ';'.join(self._escape_sysex_string(item) for item in items),
-            self._escape_sysex_string(spec.get('display', items[0])),
+            self._escape_parameter_field(items[quarter_index]),
+            ';'.join(self._escape_parameter_field(item) for item in items),
+            self._escape_parameter_field(spec.get('display', items[0])),
             normalized,
         )
 
@@ -4511,10 +4576,7 @@ class Tap(ControlSurface):
         normalized = max(0.0, min(1.0, float(spec.get('normalized', 0.0))))
         display = str(spec.get('display', 'Ready'))
         self.send_cc(72 + control_index, 8, int(round(normalized * 127.0)))
-        self._send_sys_ex_message(
-            '{}|{}|{}'.format(control_index, normalized, self._escape_sysex_string(display)),
-            0x28,
-        )
+        self._send_live_dial_value(control_index, normalized, display)
 
     def _send_simpler_action_feedback_all(self):
         if self._simpler_actions_active() or self._simpler_warp_active():
@@ -4646,7 +4708,7 @@ class Tap(ControlSurface):
             normalized = self._parameter_normalized_value(spec['parameter'])
             display = self._simpler_display_value(spec['name'], spec['parameter'])
         self.send_cc(72 + control_index, 8, int(round(max(0.0, min(1.0, normalized)) * 127.0)))
-        self._send_sys_ex_message('{}|{}|{}'.format(control_index, normalized, self._escape_sysex_string(display)), 0x28)
+        self._send_live_dial_value(control_index, normalized, display)
 
     def _send_simpler_virtual_feedback_all(self):
         if self._simpler_main_active():
@@ -6229,27 +6291,22 @@ class Tap(ControlSurface):
             performance_diagnostics.record_outgoing_sysex(message)
 
     def _send_sys_ex_message(self, name_string, manufacturer_id):
-        status_byte = 0xF0  # SysEx message start
-        end_byte = 0xF7  # SysEx message end
-        device_id = 0x01
-        name_string = self._sanitize_sysex_text(name_string)
-        data = name_string.encode('ascii', errors='ignore')
-        max_chunk_length = self.SYSEX_OUTGOING_MAX_CHUNK_LENGTH
-        if len(data) <= max_chunk_length:
-            sys_ex_message = (status_byte, manufacturer_id, device_id) + tuple(data) + (end_byte, )
-            self._send_tap_midi(sys_ex_message)
-        else:
-            num_of_chunks = (len(data) + max_chunk_length - 1) // max_chunk_length
-            for chunk_index in range(num_of_chunks):
-                start_index = chunk_index * max_chunk_length
-                end_index = start_index + max_chunk_length
-                prefix = "$"
-                if chunk_index == num_of_chunks - 1:
-                    prefix = "_"
-                chunk_data = prefix.encode('ascii') + data[start_index:end_index]
+        if manufacturer_id == 0x7D and self.UNMAPPED_PARAMETER_METADATA_ITEM in name_string:
+            # Keep positions, including leading and trailing empty dials.
+            name_string = ",".join(
+                "" if item == self.UNMAPPED_PARAMETER_METADATA_ITEM else item
+                for item in self._split_escaped_sysex_fields(name_string, ",")
+            )
+        data = self._sanitize_sysex_text(name_string).encode('ascii')
+        limit = self.SYSEX_OUTGOING_MAX_CHUNK_LENGTH
+        if len(data) <= limit:
+            self._send_tap_midi((0xF0, manufacturer_id, 0x01, *data, 0xF7))
+            return
 
-                sys_ex_message = (status_byte, manufacturer_id, device_id) + tuple(chunk_data) + (end_byte, )
-                self._send_tap_midi(sys_ex_message)
+        for start in range(0, len(data), limit):
+            end = start + limit
+            prefix = 0x5F if end >= len(data) else 0x24
+            self._send_tap_midi((0xF0, manufacturer_id, 0x01, prefix, *data[start:end], 0xF7))
 
     def _initialize_buttons(self):
         transport.set_metronome_button(ButtonElement(1, MIDI_CC_TYPE, 0, 58))
@@ -6413,21 +6470,6 @@ class Tap(ControlSurface):
         value_byte = int(round(value)) & 0x7F
         midi_cc_message = (0xB0 | channel_byte, cc_byte, value_byte)
         self._send_midi(midi_cc_message)
-
-    def _parameter_value_to_cc(self, device_param):
-        if not hasattr(device_param, 'value') or not hasattr(device_param, 'min') or not hasattr(device_param, 'max'):
-            return 0
-        
-        value = device_param.value
-        min_val = device_param.min
-        max_val = device_param.max
-        
-        if max_val == min_val:
-            return 0
-        
-        normalized = (value - min_val) / (max_val - min_val)
-        cc_value = int(round(normalized * 127))
-        return max(0, min(127, cc_value))
 
     def _create_disabled_param_listener(self, device_param, control_index):
         def listener():
@@ -6757,11 +6799,17 @@ class Tap(ControlSurface):
                         mapped_param.add_value_listener(listener)
                 except Exception:
                     pass
-                self._last_sent_parameter_cc_values[control_index] = self._parameter_value_to_cc(mapped_param)
-                self._last_sent_parameter_displays[control_index] = self._parameter_display_value(mapped_param)
-                self._last_sent_parameter_normalized_values[control_index] = round(self._parameter_normalized_value(mapped_param), 9)
                 if send_current_values:
-                    self._send_parameter_feedback(control_index, mapped_param, force_display=True)
+                    self._send_parameter_feedback(control_index, mapped_param, force_display=True, initialize_cc=True)
+                else:
+                    try:
+                        raw_value = mapped_param.value
+                    except Exception:
+                        continue
+                    normalized = self._parameter_normalized_value_from_raw(mapped_param, raw_value)
+                    self._last_sent_parameter_cc_values[control_index] = int(round(normalized * 127))
+                    self._last_sent_parameter_displays[control_index] = self._parameter_display_value(mapped_param, raw_value)
+                    self._last_sent_parameter_normalized_values[control_index] = round(normalized, 9)
 
     def _refresh_parameter_name_listeners_current_bank(self):
         self._remove_parameter_name_listeners()
@@ -7112,121 +7160,128 @@ class Tap(ControlSurface):
         if not enabled and self.was_initialized:
             self._send_sys_ex_message("", 0x47)
 
-    def _normalized_session_clip_position(self, clip):
+    def _session_clip_motion(self, clip, looping, song):
+        """Read Live boundaries once for this frame's position and velocity."""
+        try:
+            info = self._decoupled_automation_info(clip)
+            if info:
+                length = max(0.0001, float(info["note_length"]))
+            elif looping:
+                start = float(clip.loop_start)
+                length = float(clip.loop_end) - start
+            else:
+                start = float(clip.start_marker)
+                length = float(clip.end_marker) - start
+            if length <= 0.0:
+                return 0.0, 0.0
+        except Exception:
+            return 0.0, 0.0
+
+        # Live can invalidate one property mid-frame. Preserve the other
+        # reading when position or audio warp state is unavailable.
         try:
             position = float(clip.playing_position)
-            decoupled_info = self._decoupled_automation_info(clip)
-            if decoupled_info:
-                loop_length = max(0.0001, float(decoupled_info["note_length"]))
-                loop_position = self._positive_mod(
-                    position - float(decoupled_info["note_start"]),
-                    loop_length
-                )
-                return max(0.0, min(1.0, loop_position / loop_length))
-
-            if bool(clip.looping):
-                start = float(clip.loop_start)
-                end = float(clip.loop_end)
+            if info:
+                offset = self._positive_mod(position - float(info["note_start"]), length)
             else:
-                start = float(clip.start_marker)
-                end = float(clip.end_marker)
-            length = end - start
-            if length <= 0.0:
-                return 0.0
-            return max(0.0, min(1.0, (position - start) / length))
+                offset = position - start
+            progress = max(0.0, min(1.0, offset / length))
         except Exception:
-            return 0.0
-
-    def _normalized_session_clip_velocity(self, clip):
+            progress = 0.0
         try:
-            decoupled_info = self._decoupled_automation_info(clip)
-            if decoupled_info:
-                length = max(0.0001, float(decoupled_info["note_length"]))
-            elif bool(clip.looping):
-                start = float(clip.loop_start)
-                end = float(clip.loop_end)
-                length = end - start
-            else:
-                start = float(clip.start_marker)
-                end = float(clip.end_marker)
-                length = end - start
-            if length <= 0.0:
-                return 0.0
-
-            # Live reports MIDI and warped-audio positions in beats, while
-            # unwarped audio positions use seconds.
-            is_unwarped_audio = bool(clip.is_audio_clip) and not bool(clip.warping)
-            units_per_second = 1.0 if is_unwarped_audio else float(self.song().tempo) / 60.0
-            return max(0.0, units_per_second / length)
+            # Unwarped audio uses seconds. MIDI and warped audio use beats.
+            unwarped = bool(clip.is_audio_clip) and not bool(clip.warping)
+            units_per_second = 1.0 if unwarped else float(song.tempo) / 60.0
+            velocity = max(0.0, units_per_second / length)
         except Exception:
-            return 0.0
+            velocity = 0.0
+        return progress, velocity
 
     def _visible_clip_position_bytes(self):
         records = []
-        tracks = self.song().tracks
+        count = 0
+        song = self.song()
+        tracks = song.tracks
 
         for track_index in self._clip_position_feedback_track_indexes:
             try:
                 track = tracks[track_index]
                 scene_index = int(track.playing_slot_index)
-                if scene_index < 0 or scene_index >= len(track.clip_slots):
+                if not 0 <= scene_index <= 16383 or not 0 <= track_index <= 127:
                     continue
-                clip_slot = track.clip_slots[scene_index]
+                slots = track.clip_slots
+                if scene_index >= len(slots):
+                    continue
+                clip_slot = slots[scene_index]
                 if not clip_slot.has_clip:
                     continue
-                progress = self._normalized_session_clip_position(clip_slot.clip)
+                clip = clip_slot.clip
+                looping = bool(clip.looping)
+                progress, velocity = self._session_clip_motion(clip, looping, song)
                 raw_progress = int(round(progress * 16383.0))
-                velocity = self._normalized_session_clip_velocity(clip_slot.clip)
                 raw_velocity = max(0, min(2097151, int(round(velocity * 10000.0))))
-                records.extend((
-                    track_index,
-                    0x01 if bool(clip_slot.clip.looping) else 0x00,
-                    scene_index & 0x7F,
-                    (scene_index >> 7) & 0x7F,
-                    raw_progress & 0x7F,
-                    (raw_progress >> 7) & 0x7F,
-                    raw_velocity & 0x7F,
-                    (raw_velocity >> 7) & 0x7F,
-                    (raw_velocity >> 14) & 0x7F,
-                ))
+                # Mirrors MIDIModule.updateVisualFeedbackFrame. Every record
+                # contains a complete playhead, independent of previous frames.
+                flags = (0x40 if looping else 0) | (scene_index & 15)
+                if scene_index >= 16:
+                    flags |= 0x10
+                if raw_velocity >= 16384:
+                    flags |= 0x20
+                records.extend((track_index, flags))
+                if scene_index >= 16:
+                    records.append(((scene_index >> 4) & 63) | (0x40 if scene_index >= 1024 else 0))
+                    if scene_index >= 1024:
+                        records.append(scene_index >> 10)
+                records.extend((raw_progress & 127, raw_progress >> 7,
+                                raw_velocity & 127, (raw_velocity >> 7) & 127))
+                if raw_velocity >= 16384:
+                    records.append(raw_velocity >> 14)
+                count += 1
             except Exception:
                 continue
 
-        return records
+        return count, records
 
     def _send_binary_sys_ex_message(self, values, manufacturer_id):
-        values = tuple(int(value) for value in values)
-        if any(value < 0 or value > 127 for value in values):
+        # All callers supply SysEx7 byte sequences. Validate before sending
+        # and reuse existing tuples instead of re-encoding each integer.
+        try:
+            values = tuple(values)
+            if not bytes(values).isascii():
+                return
+        except (TypeError, ValueError, OverflowError):
             return
         self._send_tap_midi((0xF0, manufacturer_id, 0x01) + values + (0xF7,))
 
     def _send_chunked_binary_sys_ex_message(self, values, manufacturer_id):
-        values = tuple(int(value) for value in values)
-        if any(value < 0 or value > 127 for value in values):
+        # Validate the complete sequence first, so a malformed tail never
+        # leaves an incomplete stream at the receiver.
+        try:
+            if isinstance(values, int):
+                return
+            values = bytes(values)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not values.isascii():
             return
         maximum = self.SYSEX_OUTGOING_MAX_CHUNK_LENGTH
-        chunks = tuple(
-            values[offset:offset + maximum]
-            for offset in range(0, len(values), maximum)
-        ) or ((),)
-        for index, chunk in enumerate(chunks):
+        chunk_count = max(1, (len(values) + maximum - 1) // maximum)
+        for index in range(chunk_count):
+            offset = index * maximum
+            chunk = tuple(values[offset:offset + maximum])
             marker = (
-                ord("!") if len(chunks) == 1
-                else (ord("_") if index == len(chunks) - 1 else ord("$"))
+                ord("!") if chunk_count == 1
+                else (ord("_") if index == chunk_count - 1 else ord("$"))
             )
             self._send_tap_midi(
                 (0xF0, manufacturer_id, 0x01, marker) + chunk + (0xF7,)
             )
 
     def _send_visual_feedback_frame(self):
-        clip_bytes = self._visible_clip_position_bytes() if self._clip_position_feedback_enabled else []
-        clip_count = min(127, len(clip_bytes) // 9)
-        flags = 0x01 if self._song_is_playing() else 0x00
-        payload = tuple(
-            [0x03, flags, clip_count] +
-            clip_bytes[:clip_count * 9] +
-            [0x00]  # meter count: meters stay on their native event-driven CC path
-        )
+        count, records = self._visible_clip_position_bytes() if self._clip_position_feedback_enabled else (0, ())
+        # Version 4 and the transport bit share a byte. Meters use native CCs.
+        header = 0x44 if self._song_is_playing() else 0x04
+        payload = (header, count, *records)
         if payload == self._last_visual_feedback_payload:
             return
         self._last_visual_feedback_payload = payload
@@ -8998,8 +9053,8 @@ class Tap(ControlSurface):
         )
         return source_start, source_start + original_loop_length
 
-    def _mutator_allows_source_note_time(self, clip, start_time):
-        source_range = self._mutator_source_note_range(clip)
+    def _mutator_allows_source_note_time(self, source_range, start_time):
+        # The range is read once per synchronous edit, before changing Live.
         if not source_range:
             return True
         source_start, source_end = source_range
@@ -11896,15 +11951,17 @@ class Tap(ControlSurface):
             else:
                 clip_start = min(clip.start_time, clip.start_marker, clip.loop_start) - self.clip_length_trick
                 clip_length = (max(clip.loop_end, clip.end_marker, clip.length) + self.clip_length_trick) - clip_start
+                requested_ids = set(note_ids)
                 source_notes = [
                     note for note in clip.get_notes_extended(0, 128, clip_start, clip_length)
-                    if int(note.note_id) in set(note_ids)
+                    if int(note.note_id) in requested_ids
                 ]
             source_by_id = {int(note.note_id): note for note in source_notes}
             if len(source_by_id) != note_count or any(note_id not in source_by_id for note_id in note_ids):
                 self._send_note_add_result(transaction_id, False, 3, [])
                 return
-            if any(not self._mutator_allows_source_note_time(clip, note.start_time) for note in source_notes):
+            source_range = self._mutator_source_note_range(clip)
+            if any(not self._mutator_allows_source_note_time(source_range, note.start_time) for note in source_notes):
                 self._send_note_add_result(transaction_id, False, 3, [])
                 return
 
@@ -11913,7 +11970,7 @@ class Tap(ControlSurface):
                 delta = destination_time - earliest
                 for note in source_notes:
                     target_time = note.start_time + delta
-                    if not self._mutator_allows_source_note_time(clip, target_time):
+                    if not self._mutator_allows_source_note_time(source_range, target_time):
                         self._send_note_add_result(transaction_id, False, 3, [])
                         return
                 for note in source_notes:
@@ -12284,6 +12341,25 @@ class Tap(ControlSurface):
         for note_index in active_notes:
             self.send_note_off(note_index, 0, 0)
 
+    def _playing_note_feedback_changes(self, current_clip_notes, clip_position):
+        """Scan the snapshot once, preserving note-off order and repeated attacks."""
+        previous = self.last_playing_position
+        stopped = {
+            pitch for pitch, active in enumerate(self.currently_playing_notes) if active
+        }
+        if not stopped:
+            return [], [
+                pitch for pitch, start, _ in current_clip_notes
+                if previous <= start <= clip_position
+            ]
+        started = []
+        for pitch, start, end in current_clip_notes:
+            if start <= previous and clip_position < end:
+                stopped.discard(pitch)
+            if previous <= start <= clip_position:
+                started.append(pitch)
+        return sorted(stopped), started
+
     def _check_clip_playing_status(self, force=False):
         try:
             song = self.song()
@@ -12379,37 +12455,15 @@ class Tap(ControlSurface):
                                 else:
                                     self.last_playing_position = clip_playing.start_marker
     
-                            # check if currently playing notes are still playing in this playing position
-                            for (note_index, is_playing) in enumerate(self.currently_playing_notes):
-                                if is_playing:
-                                    # Initialize a flag to indicate if a playing note was found
-                                    found_playing_note = False
-    
-                                    # Find the notes that stopped playing in since the last update
-                                    for note in current_clip_notes:
-                                        pitch, note_start_time, end_time = note
-    
-                                        if note_start_time <= self.last_playing_position and clip_position < end_time and pitch == note_index:
-                                            # Note is still playing
-                                            found_playing_note = True
-                                            break
-    
-                                    # If no playing note was found, update the state
-                                    if not found_playing_note:
-                                        self.currently_playing_notes[note_index] = False
-                                        # send note off for note_index note.
-                                        # self.log_message("Note off: {}".format(note_index))
-                                        self.send_note_off(note_index, 0, 100)
-    
-                            # check current clip notes array which notes are on for that playing position
-                            for note in current_clip_notes:
-                                pitch, note_start_time, end_time = note
-                                if self.last_playing_position <= note_start_time <= clip_position:
-                                    # note starts playing
-                                    self.currently_playing_notes[pitch] = True
-                                    # send midi note on
-                                    # self.log_message("Note on: {}".format(pitch))
-                                    self.send_note_on(pitch, 0, 100)
+                            stopped, started = self._playing_note_feedback_changes(
+                                current_clip_notes, clip_position
+                            )
+                            for pitch in stopped:
+                                self.currently_playing_notes[pitch] = False
+                                self.send_note_off(pitch, 0, 100)
+                            for pitch in started:
+                                self.currently_playing_notes[pitch] = True
+                                self.send_note_on(pitch, 0, 100)
                             # update last playing position
                             self.last_playing_position = clip_position
                     except Exception as e:
@@ -12559,13 +12613,9 @@ class Tap(ControlSurface):
         self._update_mixer_and_tracks()
         self._on_selected_track_changed()
     
-    def _create_level_change_handler(self, index, side):
-        """
-        A factory that returns a handler function for a specific index.
-        This guarantees the index is correctly captured.
-        """
+    def _create_level_change_handler(self, index, side, track):
         def handler():
-            self._on_output_level_changed(index, side)
+            self._on_output_level_changed(index, side, source=track)
         return handler
 
     def _track_has_output_meter(self, track):
@@ -12595,7 +12645,24 @@ class Tap(ControlSurface):
             pass
 
     def _sync_visible_meter_listeners(self, meter_targets):
-        desired_tracks = set(meter_targets.values())
+        audio_targets = {
+            index: track for index, track in meter_targets.items() if self._track_has_output_meter(track)
+        }
+        unchanged = {
+            index for index, track in audio_targets.items() if self._mixer_meter_targets.get(index) is track
+        }
+        # A track routed away from audio can no longer deliver its last zero.
+        for (index, side), level in self._last_meter_values.items():
+            if level and index in meter_targets and index not in audio_targets:
+                self._send_midi((0xB9 if side == "left" else 0xBA, index, 0))
+        retained_tracks = {meter_targets[index] for index in unchanged}
+        self._mixer_meter_targets = meter_targets
+        self._last_meter_values = {
+            key: value for key, value in self._last_meter_values.items() if key[0] in unchanged
+        }
+        self._last_meter_activity_times = {
+            key: value for key, value in self._last_meter_activity_times.items() if key[0] in unchanged
+        }
         listener_maps = (
             self._track_level_listeners,
             self._return_level_listeners,
@@ -12604,15 +12671,13 @@ class Tap(ControlSurface):
 
         for listener_map in listener_maps:
             for track, (left_listener, right_listener) in list(listener_map.items()):
-                if track not in desired_tracks or not self._track_has_output_meter(track):
+                if track not in retained_tracks:
                     self._remove_output_meter_listener_pair(track, left_listener, right_listener)
                     listener_map.pop(track, None)
 
         return_tracks = self.song().return_tracks
         master_track = self.song().master_track
-        for index, track in meter_targets.items():
-            if not self._track_has_output_meter(track):
-                continue
+        for index, track in audio_targets.items():
             if track == master_track:
                 listener_map = self._master_level_listeners
             elif track in return_tracks:
@@ -12622,8 +12687,8 @@ class Tap(ControlSurface):
             if track in listener_map:
                 continue
 
-            left_handler = self._create_level_change_handler(index, "left")
-            right_handler = self._create_level_change_handler(index, "right")
+            left_handler = self._create_level_change_handler(index, "left", track)
+            right_handler = self._create_level_change_handler(index, "right", track)
             try:
                 track.add_output_meter_left_listener(left_handler)
                 track.add_output_meter_right_listener(right_handler)
@@ -12632,16 +12697,6 @@ class Tap(ControlSurface):
                 self._on_output_level_changed(index, "right", force=True)
             except RuntimeError:
                 self._remove_output_meter_listener_pair(track, left_handler, right_handler)
-
-        visible_indexes = set(meter_targets.keys())
-        self._last_meter_values = {
-            key: value for key, value in self._last_meter_values.items()
-            if key[0] in visible_indexes
-        }
-        self._last_meter_activity_times = {
-            key: value for key, value in self._last_meter_activity_times.items()
-            if key[0] in visible_indexes
-        }
 
     def _expire_inactive_mixer_meters(self, now=None):
         # Live occasionally omits the listener callback for the final
@@ -12791,23 +12846,9 @@ class Tap(ControlSurface):
         )
         tracks_changed = track_signature != self._track_list_signature
         
-        if tracks_changed:
-            # 1. Remove all old listeners to prevent leaks
-            for track, (left_listener, right_listener) in self._track_level_listeners.items():
-                self._remove_output_meter_listener_pair(track, left_listener, right_listener)
-            self._track_level_listeners.clear()
-
-            for track, (left_listener, right_listener) in self._return_level_listeners.items():
-                self._remove_output_meter_listener_pair(track, left_listener, right_listener)
-            self._return_level_listeners.clear()
-            
-            if self._master_level_listeners:
-                left_listener, right_listener = self._master_level_listeners.get(master_track, (None, None))
-                self._remove_output_meter_listener_pair(master_track, left_listener, right_listener)
-                self._master_level_listeners.clear()
-            self._last_meter_values.clear()
-            self._last_meter_activity_times.clear()
-            self._track_list_signature = track_signature
+        # The visible meter sync below reconciles actual track addresses.
+        # A rename or color change does not require resubscribing every meter.
+        self._track_list_signature = track_signature
 
         if tracks_changed or force_metadata:
             # A project snapshot must replay session metadata even if the
@@ -12921,15 +12962,20 @@ class Tap(ControlSurface):
             self._finish_mixer_control_gesture(key)
 
     def _handle_mixer_control(self, message):
-        # Strict v60 order mirrored by TapMixerControlWire:
-        # F0, 28, channel, CC, gesture state, 7-bit value, F7.
-        if (len(message) != 7 or message[0] != 0xF0 or message[1] != 0x28
+        # TapMixerControlWire. The low nibble is channel, the upper bits
+        # are the gesture. Begin and end carry no redundant value byte.
+        if (len(message) not in (5, 6) or message[0] != 0xF0 or message[1] != 0x28
                 or message[-1] != 0xF7):
             return
-
-        midi_channel, cc, gesture_state, value = message[2:6]
-        if (not 0 <= midi_channel <= 15 or not 0 <= cc <= 127
-                or gesture_state not in (0, 1, 2) or not 0 <= value <= 127):
+        address, cc = message[2], message[3]
+        midi_channel, gesture_state = address & 15, address >> 4
+        if not 0 <= cc <= 127:
+            return
+        if gesture_state == 0:
+            if len(message) != 6 or not 0 <= message[4] <= 127:
+                return
+            value = message[4]
+        elif gesture_state not in (1, 2) or len(message) != 5:
             return
 
         key = (midi_channel, cc)
@@ -12959,12 +13005,12 @@ class Tap(ControlSurface):
             return
         parameter = active[0]
         try:
-            if not liveobj_valid(parameter) or parameter.max == parameter.min:
+            if not liveobj_valid(parameter):
                 return
             target_value = self._parameter_target_value_from_normalized(
-                parameter, float(value) / 127.0
+                parameter, float(value) / 127.0, skip_fixed=True
             )
-            if parameter.value != target_value:
+            if target_value is not None and parameter.value != target_value:
                 parameter.value = target_value
         except Exception:
             pass
@@ -13124,7 +13170,6 @@ class Tap(ControlSurface):
                     meter_targets[combined_index] = return_track
             if master_track_visible:
                 meter_targets[127] = song.master_track
-        self._mixer_meter_targets = meter_targets
         self._sync_visible_meter_listeners(meter_targets)
         
         # Channels
@@ -13161,11 +13206,13 @@ class Tap(ControlSurface):
 
         self._schedule_mixer_automation_status_resends()
         
-    def _on_output_level_changed(self, index, side, force=False):
+    def _on_output_level_changed(self, index, side, force=False, source=None):
         if not self.mixer_status or index < 0 or index > 127:
             return
 
         track = self._mixer_meter_targets.get(index)
+        if source is not None and source is not track:
+            return  # A queued callback from a previous page or track order.
         if not self._track_has_output_meter(track):
             return
 
@@ -14643,24 +14690,26 @@ class Tap(ControlSurface):
         if len(message) < 4 or message[0] != 0xF0 or message[-1] != 0xF7:
             return
 
-        now = time.monotonic()
         if not hasattr(self, "_sysex_buffers"):
             self._sysex_buffers = {}
-        for stream_id, buffer_info in list(self._sysex_buffers.items()):
-            if now - buffer_info["last_chunk_at"] > self.SYSEX_CHUNK_INACTIVITY_TIMEOUT:
-                self._sysex_buffers.pop(stream_id, None)
-                if stream_id == 0x32:
-                    trace = getattr(self, "_automation_trace_pending_transfer", None) or {}
-                    self._automation_trace(
-                        trace.get("token", "?"),
-                        "transfer_timeout",
-                        "packets={} bytes={} expected_packets={} expected_bytes={}".format(
-                            buffer_info.get("chunk_count", 0),
-                            len(buffer_info.get("bytes", ())),
-                            trace.get("packet_count", "?"),
-                            trace.get("payload_bytes", "?")
+        now = None
+        if self._sysex_buffers:
+            now = time.monotonic()
+            for stream_id, buffer_info in list(self._sysex_buffers.items()):
+                if now - buffer_info["last_chunk_at"] > self.SYSEX_CHUNK_INACTIVITY_TIMEOUT:
+                    self._sysex_buffers.pop(stream_id, None)
+                    if stream_id == 0x32:
+                        trace = getattr(self, "_automation_trace_pending_transfer", None) or {}
+                        self._automation_trace(
+                            trace.get("token", "?"),
+                            "transfer_timeout",
+                            "packets={} bytes={} expected_packets={} expected_bytes={}".format(
+                                buffer_info.get("chunk_count", 0),
+                                len(buffer_info.get("bytes", ())),
+                                trace.get("packet_count", "?"),
+                                trace.get("payload_bytes", "?")
+                            )
                         )
-                    )
 
         manufacturer_id = message[1]
         message_spec = self.SYSEX_APP_TO_REMOTE.get(manufacturer_id)
@@ -14669,60 +14718,50 @@ class Tap(ControlSurface):
             # multipart buffer or reach a semantic handler.
             return
 
-        def record_accepted_packet(packet):
-            # Baseline traffic is physical MIDI traffic in both directions.
-            # Count each accepted packet/chunk exactly once after its framing
-            # and assembled-size checks; never count synthetic reconstruction.
-            if PERFORMANCE_DIAGNOSTICS_ENABLED:
-                performance_diagnostics = getattr(self, "_performance_diagnostics", None)
-                if performance_diagnostics is not None:
-                    performance_diagnostics.record_incoming_sysex(
-                        packet[1], len(packet)
-                    )
-
-        def dispatch_validated(full_message):
-            self._handle_full_sysex(full_message, message_spec)
-
-        prefix = message[2]
-        maximum_assembled_bytes = self.SYSEX_CHUNK_MAX_ASSEMBLED_BYTES_BY_ID.get(
-            manufacturer_id,
-            self.SYSEX_CHUNK_MAX_ASSEMBLED_BYTES
-        )
-
-        # Note add/remove/modify messages are binary records. Their first data
-        # byte can legitimately be '$' or '_' (pitch 36/95 for additions, or
-        # the low byte of a Live note ID for edits). Recognize the compact
-        # direct record shape before looking for chunk markers so those notes
-        # are never swallowed as an incomplete transfer.
-        direct_record_width = message_spec.direct_binary_record_width
-        direct_record_length = len(message) - 3
-        direct_binary_record = (
-            direct_record_width is not None
-            and direct_record_length > 0
-            and direct_record_length % direct_record_width == 0
-            and (
-                not message_spec.direct_binary_record_must_be_single
-                or direct_record_length == direct_record_width
-            )
-        )
-        if direct_binary_record:
-            self._sysex_buffers.pop(manufacturer_id, None)
-            record_accepted_packet(message)
-            dispatch_validated(message)
-            return
-
-        # Check if this message is chunked. Existing Tap app -> script chunks
-        # always use the prefix directly after the manufacturer id.
+        # Count accepted physical packets, never synthetic reconstruction.
+        diagnostics = getattr(self, "_performance_diagnostics", None) if PERFORMANCE_DIAGNOSTICS_ENABLED else None
         if manufacturer_id in self.CHUNKED_INCOMING_SYSEX_IDS:
+            prefix = message[2]
+            maximum_assembled_bytes = self.SYSEX_CHUNK_MAX_ASSEMBLED_BYTES_BY_ID.get(
+                manufacturer_id,
+                self.SYSEX_CHUNK_MAX_ASSEMBLED_BYTES
+            )
+
+            # Note add/remove/modify messages are binary records. Their first data
+            # byte can legitimately be '$' or '_' (pitch 36/95 for additions, or
+            # the low byte of a Live note ID for edits). Recognize the compact
+            # direct record shape before looking for chunk markers so those notes
+            # are never swallowed as an incomplete transfer.
+            direct_record_width = message_spec.direct_binary_record_width
+            direct_record_length = len(message) - 3
+            direct_binary_record = (
+                direct_record_width is not None
+                and direct_record_length > 0
+                and direct_record_length % direct_record_width == 0
+                and (
+                    not message_spec.direct_binary_record_must_be_single
+                    or direct_record_length == direct_record_width
+                )
+            )
+            if direct_binary_record:
+                self._sysex_buffers.pop(manufacturer_id, None)
+                if diagnostics is not None:
+                    diagnostics.record_incoming_sysex(manufacturer_id, len(message))
+                self._handle_full_sysex(message, message_spec)
+                return
+
+            if now is None:
+                now = time.monotonic()
             if prefix == 36:
                 # Intermediate chunk
-                chunk = list(message[3:-1])
-                is_first_chunk = manufacturer_id not in self._sysex_buffers
-                buffer_info = self._sysex_buffers.get(manufacturer_id, {
-                    "bytes": [],
-                    "last_chunk_at": now,
-                    "chunk_count": 0,
-                })
+                # Slicing already produces a sequence suitable for extend;
+                # wrapping it in list() copied every chunk a second time when
+                # Live supplied a list message.
+                chunk = message[3:-1]
+                buffer_info = self._sysex_buffers.get(manufacturer_id)
+                is_first_chunk = buffer_info is None
+                if is_first_chunk:
+                    buffer_info = {"bytes": [], "chunk_count": 0}
                 if len(buffer_info["bytes"]) + len(chunk) > maximum_assembled_bytes:
                     self._sysex_buffers.pop(manufacturer_id, None)
                     self._debug_log("Rejected oversized SysEx stream {}".format(manufacturer_id))
@@ -14740,7 +14779,8 @@ class Tap(ControlSurface):
                 buffer_info["bytes"].extend(chunk)
                 buffer_info["chunk_count"] = buffer_info.get("chunk_count", 0) + 1
                 buffer_info["last_chunk_at"] = now
-                self._sysex_buffers[manufacturer_id] = buffer_info
+                if is_first_chunk:
+                    self._sysex_buffers[manufacturer_id] = buffer_info
                 if manufacturer_id == 0x32:
                     trace = getattr(self, "_automation_trace_pending_transfer", None) or {}
                     if is_first_chunk:
@@ -14762,7 +14802,8 @@ class Tap(ControlSurface):
                                 len(buffer_info["bytes"])
                             )
                         )
-                record_accepted_packet(message)
+                if diagnostics is not None:
+                    diagnostics.record_incoming_sysex(manufacturer_id, len(message))
                 return
 
             elif prefix == 95:
@@ -14788,7 +14829,7 @@ class Tap(ControlSurface):
                     elif record_width is None or final_length <= 0 or final_length % record_width != 0:
                         return
                     buffer_info = {"bytes": [], "last_chunk_at": now}
-                chunk = list(message[3:-1])
+                chunk = message[3:-1]
                 if len(buffer_info["bytes"]) + len(chunk) > maximum_assembled_bytes:
                     self._debug_log("Rejected oversized final SysEx stream {}".format(manufacturer_id))
                     if manufacturer_id == 0x32:
@@ -14818,11 +14859,14 @@ class Tap(ControlSurface):
                             1 if actual_bytes == trace.get("payload_bytes") else 0
                         )
                     )
-                full_message = [0xF0, manufacturer_id] + buffer_info["bytes"] + [0xF7]
+                full_message = [0xF0, manufacturer_id]
+                full_message.extend(buffer_info["bytes"])
+                full_message.append(0xF7)
 
                 # Now call the original handler
-                record_accepted_packet(message)
-                dispatch_validated(full_message)
+                if diagnostics is not None:
+                    diagnostics.record_incoming_sysex(manufacturer_id, len(message))
+                self._handle_full_sysex(full_message, message_spec)
                 return
 
             else:
@@ -14845,15 +14889,17 @@ class Tap(ControlSurface):
                         "transfer_direct",
                         "bytes={}".format(len(message[2:-1]))
                     )
-                record_accepted_packet(message)
-                dispatch_validated(message)
+                if diagnostics is not None:
+                    diagnostics.record_incoming_sysex(manufacturer_id, len(message))
+                self._handle_full_sysex(message, message_spec)
                 return
 
         else:
             # Non-chunked streams never cancel an unrelated in-flight stream.
             self._sysex_buffers.pop(manufacturer_id, None)
-            record_accepted_packet(message)
-            dispatch_validated(message)
+            if diagnostics is not None:
+                diagnostics.record_incoming_sysex(manufacturer_id, len(message))
+            self._handle_full_sysex(message, message_spec)
 
     def _handle_full_sysex(self, message, message_spec=None):
         if message_spec is None:
@@ -14863,6 +14909,14 @@ class Tap(ControlSurface):
             if message_spec is None:
                 return
         route = message_spec.route
+
+        # Continuous gestures are the most frequent direct commands.
+        if route == "highResolutionDeviceControl":
+            self._set_device_control_high_resolution(message)
+            return
+        if route == "mixerControl":
+            self._handle_mixer_control(message)
+            return
 
         # Direct manipulation from Tap's synthetic EQ Eight overview bank.
         if len(message) >= 3 and route == "eqEightVisualizationEdit":
@@ -15067,14 +15121,14 @@ class Tap(ControlSurface):
                         int(note.note_id)
                         for note in clip.get_notes_extended(0, 128, clip_start, clip_length)
                     }
-                filtered_notes = []
-                filtered_note_values = []
-                for note_spec, note_values in zip(new_notes, new_note_values):
-                    if self._mutator_allows_source_note_time(clip, note_values[1]):
-                        filtered_notes.append(note_spec)
-                        filtered_note_values.append(note_values)
-                new_notes = filtered_notes
-                new_note_values = filtered_note_values
+                source_range = self._mutator_source_note_range(clip)
+                if source_range:
+                    allowed = [
+                        (spec, values) for spec, values in zip(new_notes, new_note_values)
+                        if self._mutator_allows_source_note_time(source_range, values[1])
+                    ]
+                    new_notes = [spec for spec, _ in allowed]
+                    new_note_values = [values for _, values in allowed]
                 if not new_notes:
                     if transaction_id is not None:
                         self._send_note_add_result(transaction_id, False, 3, [])
@@ -15116,58 +15170,62 @@ class Tap(ControlSurface):
         
         # remove note (also multiple)
         if len(message) >= 2 and route == "removeNotes":
-            note_ids = []
-            did_remove_notes = False
-            index = 2
-            while index + 5 <= (len(message) - 1):
-                note_id = self._from_5_7bit_bytes(message, index)
-                note_ids.append(note_id)
-                index += 5
-        
-            # Get the selected clip
-            song = self.song()
-            clip_slot = song.view.highlighted_clip_slot
-            if clip_slot is not None and clip_slot.has_clip:
-                clip = clip_slot.clip
-                decoupled_info = self._decoupled_automation_info(clip)
-                if decoupled_info:
-                    notes = clip.get_notes_extended(0, 128, decoupled_info["note_start"], decoupled_info["physical_length"])
-                    note_ids = [
-                        note_id for note_id in note_ids
-                        if any(note.note_id == note_id and self._mutator_allows_source_note_time(clip, note.start_time) for note in notes)
-                    ]
-                    if not note_ids:
-                        return
-                    remove_ids = set(note_ids)
-                    targets = []
-                    for note in notes:
-                        if note.note_id in remove_ids:
-                            targets.append((int(note.pitch), self._folded_note_time(note.start_time, decoupled_info)))
-                    matching_ids = []
-                    for note in notes:
-                        for pitch, folded_time in targets:
-                            if self._note_matches_folded_time(note, folded_time, decoupled_info, pitch=pitch):
-                                matching_ids.append(note.note_id)
-                                break
-                    if matching_ids:
-                        clip.remove_notes_by_id(tuple(matching_ids))
-                        did_remove_notes = True
-                else:
-                    clip_start = min(clip.start_time, clip.start_marker, clip.loop_start) - self.clip_length_trick
-                    clip_length = (max(clip.loop_end, clip.end_marker, clip.length) + self.clip_length_trick) - clip_start
-                    notes = clip.get_notes_extended(0, 128, clip_start, clip_length)
-                    note_ids = [
-                        note_id for note_id in note_ids
-                        if any(note.note_id == note_id and self._mutator_allows_source_note_time(clip, note.start_time) for note in notes)
-                    ]
-                    if not note_ids:
-                        return
-                    # Remove the note by ID
-                    clip.remove_notes_by_id(note_ids)
-                    did_remove_notes = True
-                if did_remove_notes:
-                    self._invalidate_selected_clip("notes", immediate=True)
-        
+            if len(message) <= 3 or (len(message) - 3) % 5:
+                return
+            note_ids = [
+                self._from_5_7bit_bytes(message, offset)
+                for offset in range(2, len(message) - 1, 5)
+            ]
+            clip_slot = self.song().view.highlighted_clip_slot
+            if clip_slot is None or not clip_slot.has_clip:
+                return
+            clip = clip_slot.clip
+            decoupled_info = self._decoupled_automation_info(clip)
+            if decoupled_info:
+                clip_start = decoupled_info["note_start"]
+                clip_length = decoupled_info["physical_length"]
+            else:
+                clip_start = min(clip.start_time, clip.start_marker, clip.loop_start) - self.clip_length_trick
+                clip_length = (max(clip.loop_end, clip.end_marker, clip.length) + self.clip_length_trick) - clip_start
+            notes = clip.get_notes_extended(0, 128, clip_start, clip_length)
+            requested = set(note_ids)
+            source_range = self._mutator_source_note_range(clip)
+            allowed = {
+                note.note_id: note for note in notes
+                if note.note_id in requested
+                and self._mutator_allows_source_note_time(source_range, note.start_time)
+            }
+            if not allowed:
+                return
+            if decoupled_info:
+                # The collection is immutable until the single removal below.
+                # Find the two neighbours of each folded start, retaining the
+                # exact tolerance even for notes straddling a rounding boundary.
+                from bisect import bisect_left
+                targets = {}
+                for note in allowed.values():
+                    targets.setdefault(int(note.pitch), []).append(
+                        self._folded_note_time(note.start_time, decoupled_info)
+                    )
+                for times in targets.values():
+                    times.sort()
+                matching_ids = []
+                for note in notes:
+                    times = targets.get(int(note.pitch))
+                    if not times:
+                        continue
+                    folded = self._folded_note_time(note.start_time, decoupled_info)
+                    index = bisect_left(times, folded)
+                    if ((index < len(times) and abs(times[index] - folded) <= 0.0005)
+                            or (index > 0 and abs(times[index - 1] - folded) <= 0.0005)):
+                        matching_ids.append(note.note_id)
+                if not matching_ids:
+                    return
+                clip.remove_notes_by_id(tuple(matching_ids))
+            else:
+                clip.remove_notes_by_id([note_id for note_id in note_ids if note_id in allowed])
+            self._invalidate_selected_clip("notes", immediate=True)
+
         # modify MULTIPLE notes
         if len(message) >= 3 and route == "modifyNotes":
             if (len(message) - 3) <= 0 or (len(message) - 3) % 16 != 0:
@@ -15187,6 +15245,12 @@ class Tap(ControlSurface):
                 notes = clip.get_notes_extended(0, 128, clip_start, clip_length)
                 did_modify_notes = False
         
+                # Live owns the note objects. Index just this fetch, then
+                # apply the same complete collection, including untouched MPE.
+                # A one-note gesture can stop at its first match.
+                by_id = {note.note_id: note for note in notes} if len(message) > 19 else None
+                source_range = self._mutator_source_note_range(clip)
+
                 # Modify the matching notes
                 while index < (len(message) - 1):
                     # One v35 record is 16 data bytes. Never decode across the
@@ -15230,19 +15294,20 @@ class Tap(ControlSurface):
                         else velocity_deviation_magnitude
                     )
 
-                    if decoupled_info:
-                        target_note = None
-                        for note in notes:
-                            if note.note_id == note_id:
-                                target_note = note
-                                break
-                        if target_note is None:
-                            continue
-                        if not self._mutator_allows_source_note_time(clip, target_note.start_time):
-                            continue
-                        if not self._mutator_allows_source_note_time(clip, start_time):
-                            continue
+                    target_note = (
+                        by_id.get(note_id) if by_id is not None else
+                        next((note for note in notes if note.note_id == note_id), None)
+                    )
+                    if target_note is None:
+                        continue
+                    if not self._mutator_allows_source_note_time(source_range, target_note.start_time):
+                        continue
+                    if not self._mutator_allows_source_note_time(source_range, start_time):
+                        continue
 
+                    if decoupled_info:
+                        # Earlier edits can change which repetitions match.
+                        # Always test the current pitch and folded time.
                         old_pitch = int(target_note.pitch)
                         old_folded_time = self._folded_note_time(target_note.start_time, decoupled_info)
                         new_offset = self._positive_mod(start_time - decoupled_info["note_start"], decoupled_info["note_length"])
@@ -15260,23 +15325,16 @@ class Tap(ControlSurface):
                                     note.velocity_deviation = velocity_deviation
                                 did_modify_notes = True
                     else:
-                        for note in notes:
-                            if note.note_id == note_id:
-                                if not self._mutator_allows_source_note_time(clip, note.start_time):
-                                    break
-                                if not self._mutator_allows_source_note_time(clip, start_time):
-                                    break
-                                note.pitch = pitch
-                                note.start_time = start_time
-                                note.duration = duration
-                                note.velocity = velocity
-                                note.mute = mute
-                                note.probability = probability
-                                if hasattr(note, 'velocity_deviation'):
-                                    note.velocity_deviation = velocity_deviation
-                                did_modify_notes = True
-                                break
-        
+                        target_note.pitch = pitch
+                        target_note.start_time = start_time
+                        target_note.duration = duration
+                        target_note.velocity = velocity
+                        target_note.mute = mute
+                        target_note.probability = probability
+                        if hasattr(target_note, 'velocity_deviation'):
+                            target_note.velocity_deviation = velocity_deviation
+                        did_modify_notes = True
+
                 # Apply the modified notes back to the clip
                 if did_modify_notes:
                     clip.apply_note_modifications(notes)
@@ -15414,11 +15472,6 @@ class Tap(ControlSurface):
             decoded = self._decode_wide_index_message(message, prefix_count=0, index_count=1)
             if decoded is not None:
                 self._stop_track_clips(decoded[1][0])
-            return
-        if len(message) >= 2 and route == "highResolutionDeviceControl":
-            self._set_device_control_high_resolution(message)
-        if len(message) >= 2 and route == "mixerControl":
-            self._handle_mixer_control(message)
             return
         if len(message) >= 2 and route == "toggleGroupFold":
             decoded = self._decode_wide_index_message(message, prefix_count=0, index_count=1)
@@ -25202,14 +25255,21 @@ class Tap(ControlSurface):
     def _to_5_7bit_bytes(self, value):
         """Encode a non-negative Live note ID without 14-bit truncation."""
         value = max(0, int(value))
-        return [(value >> (shift * 7)) & 0x7F for shift in range(5)]
+        # Five little-endian SysEx7 bytes, mirrored in TapNoteIDCodec.
+        return [
+            value & 0x7F, (value >> 7) & 0x7F, (value >> 14) & 0x7F,
+            (value >> 21) & 0x7F, (value >> 28) & 0x7F,
+        ]
 
     def _from_5_7bit_bytes(self, bytes_list, start_index=0):
         if len(bytes_list) < start_index + 5:
             return 0
-        return sum(
-            int(bytes_list[start_index + shift]) << (shift * 7)
-            for shift in range(5)
+        return (
+            int(bytes_list[start_index])
+            | (int(bytes_list[start_index + 1]) << 7)
+            | (int(bytes_list[start_index + 2]) << 14)
+            | (int(bytes_list[start_index + 3]) << 21)
+            | (int(bytes_list[start_index + 4]) << 28)
         )
     
     def _to_3_7bit_magnitude(self, value):
@@ -26309,9 +26369,7 @@ class Tap(ControlSurface):
                         performance_diagnostics.record_selected_clip_metadata_payload(
                             len(note_data), metadata_chunk_count
                         )
-                    self._send_chunked_binary_sys_ex_message(
-                        tuple(note_data), manufacturer_id
-                    )
+                    self._send_chunked_binary_sys_ex_message(note_data, manufacturer_id)
     
     def _send_selected_clip_notes_now(self):
         """
@@ -26372,7 +26430,7 @@ class Tap(ControlSurface):
                         ]
                     # self.log_message(f"Number of notes found: {len(notes)}")
                     for note in notes:
-                        note_id = int(note.note_id)
+                        note_id = note.note_id
                         pitch = int(note.pitch)
                         start_time = int(note.start_time * 1000)
                         duration = int(note.duration * 1000)
@@ -26442,14 +26500,11 @@ class Tap(ControlSurface):
                 chunk_data = data[start_index:end_index]
 
                 # Add prefix and suffix to chunks
-                prefix = (
-                    "!" if num_of_chunks == 1
-                    else ("_" if chunk_index == num_of_chunks - 1 else "$")
+                marker = (
+                    ord("!") if num_of_chunks == 1
+                    else (ord("_") if chunk_index == num_of_chunks - 1 else ord("$"))
                 )
-                chunk_data = prefix.encode('ascii') + chunk_data
-
-                # Send the SysEx message
-                sys_ex_message = (status_byte, manufacturer_id, device_id) + tuple(chunk_data) + (end_byte,)
+                sys_ex_message = (status_byte, manufacturer_id, device_id, marker) + tuple(chunk_data) + (end_byte,)
                 self._send_tap_midi(sys_ex_message)
 
     def send_out_playing_pos(self, value, beats_per_bar, force=False, hidden=False):
