@@ -163,6 +163,14 @@ def performance_diagnostics_class():
 TapPerformanceDiagnostics = performance_diagnostics_class()
 
 
+class AutomationRestoreSupport:
+    _active_high_resolution_gestures = frozenset()
+    _active_mixer_control_gestures = MappingProxyType({})
+    _automation_write_state = extracted_method("_automation_write_state")
+    _restore_written_automation = extracted_method("_restore_written_automation")
+    _report_written_automation = extracted_method("_report_written_automation")
+
+
 class AutomationTraceSupport:
     _automation_trace_expected_group = extracted_method(
         "_automation_trace_expected_group"
@@ -2840,8 +2848,8 @@ class TransportTests(unittest.TestCase):
             def _parameter_is_automatable(self, _parameter):
                 return True
 
-            def _parameter_automation_is_enabled(self, _parameter):
-                return True
+            def _automation_write_state(self, _parameter):
+                return (1, False)
 
             def _authored_automation_steps(self, _clip, _parameter, _control_index):
                 return None
@@ -3587,8 +3595,8 @@ class TransportTests(unittest.TestCase):
             def _decoupled_automation_info(self, _clip, _parameter):
                 return None
 
-            def _parameter_automation_is_enabled(self, _parameter):
-                return False
+            def _automation_write_state(self, _parameter):
+                return (0, False)
 
             def _automation_envelope_supports_point_events(self, candidate):
                 return candidate is envelope
@@ -3723,10 +3731,11 @@ class TransportTests(unittest.TestCase):
             def _finalize_automation_pencil_stroke(self):
                 pass
 
-            def _parameter_automation_is_enabled(self, _parameter):
-                return False
+            def _automation_write_state(self, _parameter):
+                return (0, False)
 
-            def _re_enable_parameter_automation(self, _parameter):
+            def _restore_written_automation(self, _parameter, before):
+                self.restore_before = before
                 self.reenable_calls += 1
 
             def _automation_envelope_supports_point_events(self, candidate):
@@ -3851,6 +3860,7 @@ class TransportTests(unittest.TestCase):
             0.333333333, 0.523598776, 0.666666667, 1.0,
         ))
         self.assertEqual(harness.reenable_calls, 1)
+        self.assertEqual(harness.restore_before, (0, False))
         self.assertEqual(harness.end_calls, 1)
         self.assertEqual(len(harness.scheduled), 1)
         self.assertEqual(harness.scheduled[0][0], 2)
@@ -4362,9 +4372,6 @@ class TransportTests(unittest.TestCase):
                     "value": raw_value,
                 })())
 
-            def _parameter_automation_is_enabled(self, _parameter):
-                return True
-
             def schedule_message(self, ticks, callback):
                 self.scheduled.append((ticks, callback))
 
@@ -4405,7 +4412,7 @@ class TransportTests(unittest.TestCase):
             "undo_step_attempted": False,
             "undo_step_started": False,
             "awaiting_final_audit": False,
-            "automation_should_re_enable": False,
+            "automation_before": None,
             "write_token": "shape",
             "completed": False,
         }
@@ -4491,7 +4498,7 @@ class TransportTests(unittest.TestCase):
             "group_creation_reversed": {},
             "cleared": False,
             "undo_step_started": False,
-            "automation_should_re_enable": False,
+            "automation_before": None,
             "completed": False,
         }
 
@@ -4773,9 +4780,6 @@ class TransportTests(unittest.TestCase):
                 self.traces = []
 
             def _end_undo_step(self, _started):
-                pass
-
-            def _re_enable_parameter_automation(self, _parameter):
                 pass
 
             def schedule_message(self, ticks, callback):
@@ -5738,10 +5742,7 @@ class TransportTests(unittest.TestCase):
                 ))
                 return True
 
-            def _parameter_automation_is_enabled(self, _parameter):
-                return False
-
-            def _re_enable_parameter_automation(self, _parameter):
+            def _restore_written_automation(self, _parameter, before):
                 self.assert_undo_is_open = self.begin_count > self.end_count
                 self.reenable_count += 1
 
@@ -5760,7 +5761,7 @@ class TransportTests(unittest.TestCase):
             object(),
             baseline + (inserted,),
             ((1.0, 2.0),),
-            True
+            automation_before=(1, False)
         )
 
         self.assertTrue(applied)
@@ -6029,26 +6030,42 @@ class TransportTests(unittest.TestCase):
             harness.traces[0][2]
         )
 
-    def test_exact_delta_uses_one_wait_and_one_write_for_duplicate_seam(self):
+    def _settled_delta_fixture(self, song):
         class Event:
             def __init__(self, time_value, value):
                 self.time = time_value
                 self.value = value
 
         class Envelope:
-            def __init__(self):
-                self.events = [Event(1.0, 0.2), Event(2.0, 0.3)]
+            def __init__(self, points):
+                self.events = [Event(t, v) for t, v in points]
                 self.deletes = []
 
             def delete_events_in_range(self, start, end):
-                # Live publishes this mutation only on a later callback.
                 self.deletes.append((start, end))
+                self.events = [
+                    event for event in self.events if not start <= event.time < end
+                ]
 
             def events_in_range(self, start, end):
                 raise AssertionError("single-pass edits do not probe Live")
 
-        class Harness:
+        class Harness(AutomationRestoreSupport):
             AUTOMATION_EXACT_POST_COMMIT_SETTLE_TICKS = 2
+            AUTOMATION_EXACT_VERTICAL_TIME_SPACING = 0.00002
+            _exact_delta_write_intervals = extracted_method(
+                "_exact_delta_write_intervals"
+            )
+            _automation_step_from_entry = extracted_method("_automation_step_from_entry")
+            _automation_step_tuple = extracted_method("_automation_step_tuple")
+            _automation_step_id = extracted_method("_automation_step_id")
+            _automation_step_order = extracted_method("_automation_step_order")
+            _reconstruct_exact_automation_delta = extracted_method(
+                "_reconstruct_exact_automation_delta"
+            )
+            _spread_exact_automation_verticals = extracted_method(
+                "_spread_exact_automation_verticals"
+            )
             _start_settled_exact_automation_delta = extracted_method(
                 "_start_settled_exact_automation_delta"
             )
@@ -6087,16 +6104,12 @@ class TransportTests(unittest.TestCase):
                 self.undo_ends += int(bool(started))
                 self.events.append("undo-end")
 
-            def _parameter_automation_is_enabled(self, _parameter):
-                return False
+            _close_exact_automation_write_attempt = extracted_method(
+                "_close_exact_automation_write_attempt"
+            )
 
-            def _re_enable_parameter_automation(self, _parameter):
-                self.events.append("re-enable")
-
-            def _close_exact_automation_write_attempt(self, state):
-                if state.get("undo_step_started"):
-                    state["undo_step_started"] = False
-                    self._end_undo_step(True)
+            def song(self):
+                return song
 
             def _automation_sorted_steps(self, steps):
                 return tuple(sorted(steps, key=lambda step: (step[0], step[5])))
@@ -6117,6 +6130,143 @@ class TransportTests(unittest.TestCase):
             def _debug_log(self, message):
                 raise AssertionError(message)
 
+        return Harness, Envelope
+
+    def test_active_linear_delta_retains_an_endpoint_until_creation(self):
+        song = type("Song", (), {"re_enable_automation_enabled": False})()
+        Harness, Envelope = self._settled_delta_fixture(song)
+        parameter = type("Parameter", (), {"automation_state": 1})()
+
+        # Filter Drive tx 131, the middle of three, and a left-endpoint move.
+        for points, moved, new_time, retained in (
+                (((0.3125, 0.348652005196), (0.875, 0.438113013903)), 1, 1.125, 0),
+                (((0.9999, 0.4), (1.0, 0.4), (1.0001, 0.4)), 1, 1.0, 2),
+                (((0.25, 0.4), (1.0, 0.4)), 0, 0.625, 1)):
+            with self.subTest(points=points):
+                harness, envelope = Harness(), Envelope(points)
+                baseline = tuple(
+                    (t, 0.125, v, 0.0, i, i + 1, True, 0.5, 0.5, 0.5, 0.5)
+                    for i, (t, v) in enumerate(points)
+                )
+                replacement = "R:{0}:{0}:{1}:0.125:0.131127:0:{0}:{2}:1:0.5:0.5:0.5:0.5"
+                steps, ranges = harness._reconstruct_exact_automation_delta(
+                    baseline, [replacement.format(moved, new_time, moved + 1)], (0.0, 4.0)
+                )
+                steps, ranges, _, _ = harness._spread_exact_automation_verticals(steps, ranges)
+                endpoint = envelope.events[retained]
+                state = harness._start_settled_exact_automation_delta(
+                    {"clip": object(), "device_param": parameter, "snapshot": baseline},
+                    envelope, steps, ranges, harness._automation_write_state(parameter),
+                    single_point_edit=True
+                )
+                self.assertEqual(len(envelope.deletes), 1)
+                self.assertEqual(envelope.events, [endpoint])
+                self.assertEqual([ticks for ticks, _ in harness.scheduled], [1])
+                harness.scheduled.pop()[1]()
+                self.assertEqual(harness.events, ["undo-end"])
+                self.assertEqual(
+                    harness.created,
+                    [(step[0], step[2], step[5]) for step in reversed(steps)
+                     if step[0] != endpoint.time]
+                )
+                self.assertEqual(
+                    sorted((item.time, item.value) for item in envelope.events),
+                    [(step[0], step[2]) for step in steps]
+                )
+                self.assertEqual(state["intervals"], ranges)
+                self.assertEqual([ticks for ticks, _ in harness.scheduled], [2])
+
+                for before, single in (
+                        ((2, True), True), ((0, False), True), ((1, False), False)):
+                    harness, envelope = Harness(), Envelope(points)
+                    state = harness._start_settled_exact_automation_delta(
+                        {"clip": object(), "device_param": parameter, "snapshot": baseline},
+                        envelope, steps, ranges, before, single_point_edit=single
+                    )
+                    self.assertEqual(state["write_intervals"], ranges)
+                    self.assertEqual(envelope.events, [])
+                    harness.scheduled.pop()[1]()
+
+    def test_linear_insert_keeps_existing_points_on_the_playing_envelope(self):
+        song = type("Song", (), {"re_enable_automation_enabled": False})()
+        Harness, Envelope = self._settled_delta_fixture(song)
+
+        class InsertHarness(Harness):
+            _handle_exact_automation_delta = extracted_method("_handle_exact_automation_delta")
+            _automation_payload_checksum = extracted_method("_automation_payload_checksum")
+
+            def _resolve_automation_context(self, *_args):
+                return context, envelope, context["snapshot"], "OLD", "ok"
+
+            def _automation_envelope_supports_point_events(self, _envelope):
+                return True
+
+            def _finalize_exact_automation_delta(self, state):
+                self.audit_ranges = state["intervals"]
+
+        # Tone Sculpt 2 tx 175/176 and the reversed order of the first taps.
+        for times, position, inserted in (
+                ((18.0,), 1, 32.0), ((18.0, 32.0), 1, 26.0), ((32.0,), 0, 18.0)):
+            with self.subTest(times=times, inserted=inserted):
+                value = 0.692913025383
+                envelope = Envelope([(t, value) for t in times])
+                originals = tuple(envelope.events)
+                context = {
+                    "domain": (0.0, 64.0),
+                    "clip": object(),
+                    "device_param": type("Parameter", (), {"automation_state": 1})(),
+                    "snapshot": tuple(
+                        (t, 0.125, value, 0.0, 0, i + 1, True, 0.5, 0.5, 0.5, 0.5)
+                        for i, t in enumerate(times)
+                    ),
+                }
+                harness = InsertHarness()
+                entry = "I:{}:{}:0.125:0.692913:0:42:{}:1:0.5:0.5:0.5:0.5".format(
+                    position, inserted, position + 1
+                )
+                fields = ["D", "3", "CTX", "OLD", "0.125", entry]
+                checksum = harness._automation_payload_checksum("|".join(fields))
+                harness._handle_exact_automation_delta(
+                    fields + ["1", "{:08X}".format(checksum), "176"]
+                )
+                self.assertEqual(tuple(envelope.events), originals)
+                self.assertEqual(len(envelope.deletes), 1)
+                self.assertEqual(harness.created, [])
+                self.assertEqual([t for t, _ in harness.scheduled], [1])
+                harness.scheduled.pop()[1]()
+                self.assertEqual(harness.created, [(inserted, 0.692913, position + 1)])
+                self.assertEqual(harness.events, ["undo-end"])
+                self.assertEqual([t for t, _ in harness.scheduled], [2])
+                harness.scheduled.pop()[1]()
+                self.assertEqual(harness.audit_ranges, ((18.0, 32.0),))
+                self.assertEqual(harness.scheduled, [])
+
+    def test_exact_delta_keeps_full_write_for_dependent_or_structural_edits(self):
+        class Harness:
+            AUTOMATION_EXACT_VERTICAL_TIME_SPACING = 0.00002
+            _exact_delta_write_intervals = extracted_method("_exact_delta_write_intervals")
+
+        first = (1.0, 0.125, 0.2, 0.0, 1, 1, True, 0.5, 0.5, 0.5, 0.5)
+        last = (2.0, 0.125, 0.2, 0.0, 2, 2, True, 0.5, 0.5, 0.5, 0.5)
+        moved = (1.5,) + last[1:]
+        curved = first[:-4] + (0.2, 0.3, 0.5, 0.8)
+        full = ((1.0, 2.0),)
+        for old, new, ranges in (
+                ((first,), (moved,), full),
+                ((first, last), (first,), full),
+                ((first, last), (first, last, last), full),
+                ((first, last), (first, (1.00002,) + moved[1:], last), full),
+                ((first, last), (first, moved[:-4] + curved[-4:], last), full),
+                ((first, last), (first, moved, last[:2] + (0.9,) + last[3:]), full),
+                ((curved, last), (curved, moved), full),
+                ((first, last), (first, moved[:-4] + curved[-4:]), full),
+                ((first, last), (first, (1.00002,) + moved[1:]), full),
+                ((first, last), (first, moved), ((1.5, 2.0),)),
+                ((first, last), (first, moved), ((1.0, 1.5), (1.9, 2.0))),
+                ((first, last), ((1.1,) + first[1:], moved), full)):
+            self.assertEqual(Harness()._exact_delta_write_intervals(old, new, ranges), ranges)
+
+    def test_exact_delta_uses_one_wait_and_one_write_for_duplicate_seam(self):
         curved = (0.12, 0.68, 0.45, 1.0)
         steps = (
             (1.0, 0.125, 0.7, 0.0, 1, 1, True, *curved),
@@ -6124,14 +6274,23 @@ class TransportTests(unittest.TestCase):
             (2.0, 0.125, 0.2, 0.0, 3, 3, True, *curved),
             (3.0, 0.125, 0.7, 0.0, 4, 4, True, 0.5, 0.5, 0.5, 0.5),
         )
-        envelope = Envelope()
-        harness = Harness()
+        song = type("Song", (), {"re_enable_automation_enabled": False})()
+        Harness, Envelope = self._settled_delta_fixture(song)
+        harness, envelope = Harness(), Envelope([(1.0, 0.2), (2.0, 0.3)])
+
+        class Parameter:
+            automation_state = 1
+
+            def re_enable_automation(self):
+                harness.events.append("re-enable")
+
+        parameter = Parameter()
         state = harness._start_settled_exact_automation_delta(
-            {"clip": object(), "device_param": object()},
+            {"clip": object(), "device_param": parameter},
             envelope,
             steps,
             ((1.0, 3.0),),
-            automation_should_re_enable=True,
+            automation_before=harness._automation_write_state(parameter),
             trace_token="duplicate-1"
         )
 
@@ -6141,6 +6300,9 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(harness.undo_ends, 0)
         self.assertEqual(harness.scheduled[0][0], 1)
 
+        # Between clear and create the button lights, even though the
+        # parameter already reports active at the end of creation.
+        song.re_enable_automation_enabled = True
         harness.scheduled.pop(0)[1]()
 
         self.assertEqual(
@@ -6520,7 +6682,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(harness.errors, [((4, "19"), {"status": "transport"})])
 
     def test_exact_delta_starts_clear_settle_writer_before_reading_acceptance(self):
-        class Harness:
+        class Harness(AutomationRestoreSupport):
             AUTOMATION_EXACT_POST_COMMIT_SETTLE_TICKS = 2
             _handle_exact_automation_delta = extracted_method(
                 "_handle_exact_automation_delta"
@@ -6578,19 +6740,19 @@ class TransportTests(unittest.TestCase):
                      0.5, 0.5, 0.5, 0.5),
                 ), ((0.0, 2.0),))
 
-            def _parameter_automation_is_enabled(self, _parameter):
-                return False
+            def _automation_write_state(self, _parameter):
+                return (0, False)
 
             def _automation_envelope_supports_point_events(self, _envelope):
                 return True
 
             def _start_settled_exact_automation_delta(
                     self, context, envelope, final_steps, intervals,
-                    automation_should_re_enable=False, required_domain_end=None,
-                    trace_token=None):
+                    automation_before=None, required_domain_end=None,
+                    trace_token=None, single_point_edit=False):
                 self.range_write = (
                     context, envelope, final_steps, tuple(intervals),
-                    automation_should_re_enable, required_domain_end, trace_token
+                    automation_before, required_domain_end, trace_token
                 )
                 if required_domain_end is not None:
                     context["clip"].end_marker = required_domain_end
@@ -6630,8 +6792,8 @@ class TransportTests(unittest.TestCase):
             def _send_exact_automation_delta_response(self, *args):
                 self.response = args
 
-            def _re_enable_after_automation_write(self, *_args):
-                pass
+            def _send_re_enable_automation_enabled(self, force=False):
+                self.reported_button = force
 
             def _refresh_parameter_metadata_on_automation_change(self):
                 pass
@@ -6660,7 +6822,7 @@ class TransportTests(unittest.TestCase):
             [0.99998, 1.0]
         )
         self.assertEqual(harness.range_write[3], ((0.0, 2.0),))
-        self.assertTrue(harness.range_write[4])
+        self.assertEqual(harness.range_write[4], (0, False))
         self.assertEqual(harness.range_write[5], 5.0)
         self.assertEqual(harness.range_write[6], "44")
         self.assertEqual(harness.accepted_reads, 0)
@@ -6668,9 +6830,11 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(len(harness.scheduled), 1)
         self.assertEqual(harness.scheduled[0][0], 1)
 
-        harness.scheduled[0][1]()
+        harness.scheduled.pop(0)[1]()
 
         self.assertEqual(harness.accepted_reads, 1)
+        self.assertTrue(harness.reported_button)
+        self.assertEqual(harness.scheduled, [])
         self.assertTrue(harness.assert_live_records)
         self.assertEqual(harness.stored[-1][0], 5.0)
         self.assertEqual(harness.response[0]["domain"], (0.0, 5.0))
@@ -9019,45 +9183,113 @@ class TransportTests(unittest.TestCase):
         harness._activate_follow_actions_for_playing_clips()
         self.assertEqual(harness.activated, [(0, 73, True)])
 
-    def test_post_write_does_not_reenable_already_enabled_automation(self):
+    def test_automation_restore_only_targets_new_overrides_inside_the_edit(self):
         class Parameter:
-            automation_state = 1
+            def re_enable_automation(self):
+                events.append("parameter")
 
-        class Harness:
-            _re_enable_after_automation_write = extracted_method(
-                "_re_enable_after_automation_write"
-            )
-            _parameter_automation_is_enabled = extracted_method(
-                "_parameter_automation_is_enabled"
-            )
+        class Song:
+            def re_enable_automation(self):
+                events.append("song")
 
-            def __init__(self):
-                self.reenable_calls = 0
-                self.scheduled = []
-                self.enabled_updates = 0
+        class Harness(AutomationRestoreSupport):
+            _finish_automation_write = extracted_method("_finish_automation_write")
 
-            def _re_enable_parameter_automation(self, _parameter):
-                self.reenable_calls += 1
-
-            def _re_enable_written_automation_if_needed(self, _parameter):
-                raise AssertionError("enabled automation needs no retry")
+            def song(self):
+                return song
 
             def _send_re_enable_automation_enabled(self, force=False):
-                if force:
-                    self.enabled_updates += 1
+                events.append(("feedback", force))
 
             def schedule_message(self, ticks, callback):
-                self.scheduled.append((ticks, callback))
+                events.append(("retry", ticks))
 
-            def _debug_log(self, _message):
-                pass
+            def _debug_log(self, message):
+                raise AssertionError(message)
 
+        song = Song()
+        parameter = Parameter()
         harness = Harness()
-        harness._re_enable_after_automation_write(Parameter(), True)
+        for start, finish, restore in (
+                ((1, False), (1, False), False),  # Ordinary active edit
+                ((1, False), (1, True), True),    # Button lit during the edit
+                ((1, True), (1, True), False),    # Another control was overridden
+                ((1, True), (2, True), True),     # Only restore this target
+                ((1, False), (2, True), True),
+                ((0, False), (2, True), True),    # First envelope
+                ((2, True), (2, True), False),    # Existing manual override
+                ((1, False), (0, True), False),   # Last point removed
+                ((0, False), (0, False), False)):
+            with self.subTest(start=start, finish=finish):
+                events = []
+                parameter.automation_state, song.re_enable_automation_enabled = start
+                before = harness._automation_write_state(parameter)
+                parameter.automation_state, song.re_enable_automation_enabled = finish
+                harness._finish_automation_write(parameter, before)
+                self.assertEqual(events, (["parameter"] if restore else []) + [
+                    ("feedback", True)
+                ])
 
-        self.assertEqual(harness.reenable_calls, 0)
-        self.assertEqual(harness.scheduled, [])
-        self.assertEqual(harness.enabled_updates, 1)
+        # A real gesture on the target wins over the editor, including
+        # when a different dial is mapped to the same parameter.
+        song.re_enable_automation_enabled = True
+        parameter.automation_state = 2
+        events = []
+        harness._active_high_resolution_gestures = {3}
+        harness._current_connected_parameter_for_control = lambda index: parameter
+        harness._restore_written_automation(parameter, (1, False))
+        harness._active_high_resolution_gestures = set()
+        harness._active_mixer_control_gestures = {(1, 4): (parameter, True)}
+        harness._restore_written_automation(parameter, (1, False))
+        self.assertEqual(events, [])
+        harness._active_mixer_control_gestures = {(1, 4): (Parameter(), True)}
+        harness._restore_written_automation(parameter, (1, False))
+        self.assertEqual(events, ["parameter"])
+
+    def test_old_exact_write_cleanup_cannot_restore_during_next_edit(self):
+        class Harness(AutomationRestoreSupport):
+            _close_exact_automation_write_attempt = extracted_method(
+                "_close_exact_automation_write_attempt"
+            )
+            _complete_exact_automation_full_write = extracted_method(
+                "_complete_exact_automation_full_write"
+            )
+
+            def song(self):
+                return song
+
+            def _end_undo_step(self, started):
+                events.append("end")
+
+            def _debug_log(self, message):
+                events.append("error")
+
+        class Parameter:
+            automation_state = 2
+
+            def re_enable_automation(self):
+                events.append("target")
+                raise RuntimeError("Live refused restore")
+
+        song = type("Song", (), {"re_enable_automation_enabled": True})()
+        events = []
+        harness = Harness()
+        parameter = Parameter()
+        state = {
+            "context": {"device_param": parameter},
+            "automation_before": (1, False),
+            "undo_step_attempted": True,
+            "undo_step_started": True,
+        }
+        harness._close_exact_automation_write_attempt(state)
+        self.assertEqual(events, ["target", "error", "end"])
+        # A new clear exposes state 0, then a real manual gesture sets 2.
+        # No completion or cleanup of the first write may touch either.
+        parameter.automation_state = 0
+        harness._complete_exact_automation_full_write(state)
+        parameter.automation_state = 2
+        harness._close_exact_automation_write_attempt(state)
+        self.assertEqual(events, ["target", "error", "end"])
 
     def test_groove_edit_has_capability_rollback_and_listener_symmetry(self):
         source = SOURCE.read_text(encoding="utf-8")

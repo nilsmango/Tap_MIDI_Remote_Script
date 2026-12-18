@@ -11036,6 +11036,7 @@ class Tap(ControlSurface):
             source_info["note_start"],
             factor
         )
+        automation_before = self._automation_write_state(device_param)
         if envelope is None and hasattr(clip, "create_automation_envelope"):
             try:
                 envelope = clip.create_automation_envelope(device_param)
@@ -11044,7 +11045,6 @@ class Tap(ControlSurface):
         if envelope is None:
             return False
 
-        automation_should_re_enable = self._parameter_automation_is_enabled(device_param) or envelope is not None
         if (self._automation_envelope_supports_point_events(envelope)
                 and self._automation_steps_use_exact_events(stretched_steps)):
             write_steps = self._expanded_decoupled_automation_steps(
@@ -11086,7 +11086,7 @@ class Tap(ControlSurface):
             control_index,
             stretched_steps
         )
-        self._re_enable_after_automation_write(device_param, automation_should_re_enable)
+        self._finish_automation_write(device_param, automation_before)
         return True
 
     def _stretch_clip_automation(self, clip, source_start, source_length, target_length, source_decoupled_info=None, target_decoupled_info=None):
@@ -11230,6 +11230,7 @@ class Tap(ControlSurface):
             "physical_length": target_length,
             "physical_end": source_start + target_length,
         }
+        automation_before = self._automation_write_state(device_param)
         if envelope is None and hasattr(clip, "create_automation_envelope"):
             try:
                 envelope = clip.create_automation_envelope(device_param)
@@ -11238,7 +11239,6 @@ class Tap(ControlSurface):
         if envelope is None:
             return False
 
-        automation_should_re_enable = self._parameter_automation_is_enabled(device_param) or envelope is not None
         if (self._automation_envelope_supports_point_events(envelope)
                 and self._automation_steps_use_exact_events(duplicated_steps)):
             if not self._write_exact_automation_events_to_envelope(
@@ -11262,7 +11262,7 @@ class Tap(ControlSurface):
             )
             self._write_automation_steps_to_envelope(envelope, device_param, coupled_info, write_steps)
         self._store_authored_automation_steps(clip, device_param, control_index, duplicated_steps)
-        self._re_enable_after_automation_write(device_param, automation_should_re_enable)
+        self._finish_automation_write(device_param, automation_before)
         return True
 
     def _merge_decoupled_automation_span(self, previous_steps, edited_steps, page_start, page_end):
@@ -19406,7 +19406,7 @@ class Tap(ControlSurface):
             except Exception:
                 envelope = None
 
-        automation_was_enabled = self._parameter_automation_is_enabled(device_param)
+        automation_before = self._automation_write_state(device_param)
         if envelope is None and hasattr(clip, 'create_automation_envelope'):
             try:
                 envelope = clip.create_automation_envelope(device_param)
@@ -19461,7 +19461,7 @@ class Tap(ControlSurface):
             "last_point": None,
             "next_sequence": 1,
             "entries": [],
-            "automation_should_re_enable": automation_was_enabled or envelope is not None,
+            "automation_before": automation_before,
             "failed": False,
             "context": context,
             "undo_step_attempted": False,
@@ -19681,10 +19681,8 @@ class Tap(ControlSurface):
                     state["logical_steps"]
                 )
             self._send_incremental_automation_pencil_response(state, page_start, page_end, write_token)
-            self._re_enable_after_automation_write(
-                state["device_param"],
-                state["automation_should_re_enable"]
-            )
+            if state["entries"]:
+                self._finish_automation_write(state["device_param"], state["automation_before"])
             self._refresh_parameter_metadata_on_automation_change()
         finally:
             self._finalize_automation_pencil_stroke(state)
@@ -20109,7 +20107,7 @@ class Tap(ControlSurface):
 
     def _apply_exact_automation_delta(
             self, context, envelope, final_steps, intervals,
-            automation_should_re_enable=False, required_domain_end=None,
+            automation_before=None, required_domain_end=None,
             trace_token=None, range_already_cleared=False,
             manage_undo=True, group_creation_reversed=None):
         """Synchronously rewrite each curve-dependent edit range.
@@ -20203,11 +20201,8 @@ class Tap(ControlSurface):
                 reversed_group_count += int(getattr(
                     self, "_last_exact_automation_range_reversed_groups", 0
                 ))
-            if (automation_should_re_enable
-                    and not self._parameter_automation_is_enabled(
-                        context["device_param"]
-                    )):
-                self._re_enable_parameter_automation(context["device_param"])
+            if manage_undo and automation_before is not None:
+                self._restore_written_automation(context["device_param"], automation_before)
             return True
         except Exception as e:
             self._debug_log(
@@ -20231,11 +20226,57 @@ class Tap(ControlSurface):
                     )
                 )
 
+    def _exact_delta_write_intervals(self, baseline, final_steps, intervals):
+        """Avoid emptying a small active linear envelope for a single edit."""
+        if (len(intervals) != 1 or len(final_steps) not in (2, 3)
+                or len(final_steps) - len(baseline) not in (0, 1)):
+            return intervals
+        start, end = intervals[0]
+        if (start > baseline[0][0] or end < baseline[-1][0]
+                or start > final_steps[0][0] or end < final_steps[-1][0]):
+            return intervals
+
+        # Curves, verticals and close boundary groups need the full range.
+        minimum_gap = self.AUTOMATION_EXACT_VERTICAL_TIME_SPACING + 0.000001
+        for steps in (baseline, final_steps):
+            previous = None
+            for step in steps:
+                if (len(step) != 11 or not step[6]
+                        or step[7:11] != (0.5, 0.5, 0.5, 0.5)):
+                    return intervals
+                if previous is not None and step[0] - previous <= minimum_gap:
+                    return intervals
+                previous = step[0]
+
+        if len(final_steps) > len(baseline):
+            # A single isolated insertion needs only its own empty slot.
+            # Reconstruction renumbers the following points, so ignore just
+            # the generated order when checking that all old events survived.
+            for index, step in enumerate(final_steps):
+                retained = final_steps[:index] + final_steps[index + 1:]
+                if all(old[:5] == new[:5] and old[6:] == new[6:]
+                       for old, new in zip(baseline, retained)):
+                    return ((step[0], step[0]),)
+            return intervals
+
+        if sum(old != new for old, new in zip(baseline, final_steps)) != 1:
+            return intervals
+        # Cut in the gap shared by both timelines. Prefer the right endpoint
+        # so it already exists for the right-to-left creation pass. The left
+        # endpoint is safe only because its outgoing segment is linear.
+        if baseline[-1] == final_steps[-1]:
+            neighbour = max(baseline[-2][0], final_steps[-2][0])
+            return ((start, (neighbour + baseline[-1][0]) * 0.5),)
+        if baseline[0] == final_steps[0]:
+            neighbour = min(baseline[1][0], final_steps[1][0])
+            return (((baseline[0][0] + neighbour) * 0.5, end),)
+        return intervals
+
     def _clear_settled_exact_automation_delta_ranges(self, state):
         """Clear once, then create once on the following Live callback."""
         envelope = state["envelope"]
         padding = 0.0000001
-        for interval_start, interval_end in state["intervals"]:
+        for interval_start, interval_end in state["write_intervals"]:
             envelope.delete_events_in_range(
                 float(interval_start),
                 max(float(interval_start) + padding, float(interval_end))
@@ -20244,7 +20285,7 @@ class Tap(ControlSurface):
         self._automation_trace(
             state["write_token"],
             "delta_range_clear",
-            "ranges={} mode=single_pass".format(len(state["intervals"]))
+            "ranges={} mode=single_pass".format(len(state["write_intervals"]))
         )
         self.schedule_message(
             1,
@@ -20265,7 +20306,7 @@ class Tap(ControlSurface):
             # as a conservative fallback for a pathological group that had no
             # writable space. The complete range is still created right-to-
             # left so every curved point sees its right endpoint exactly once.
-            for interval_start, interval_end in state["intervals"]:
+            for interval_start, interval_end in state["write_intervals"]:
                 interval_steps = tuple(
                     step for step in state["final_steps"]
                     if (float(step[0]) >= float(interval_start) - 0.000001
@@ -20281,9 +20322,7 @@ class Tap(ControlSurface):
                     state["context"],
                     state["envelope"],
                     state["final_steps"],
-                    state["intervals"],
-                    False,
-                    None,
+                    state["write_intervals"],
                     trace_token=state["write_token"],
                     range_already_cleared=True,
                     manage_undo=False,
@@ -20291,24 +20330,13 @@ class Tap(ControlSurface):
                         "group_creation_reversed"
                     ]):
                 raise RuntimeError("range creation failed")
-            # Clearing the last event can put Live's parameter into the
-            # overridden state. Restore automation as part of the creation
-            # callback, before the undo lease closes; the later response is
-            # observational and must not add a separate re-enable Undo item.
-            if (state.get("automation_should_re_enable", False)
-                    and not self._parameter_automation_is_enabled(
-                        state["context"]["device_param"]
-                    )):
-                self._re_enable_parameter_automation(
-                    state["context"]["device_param"]
-                )
             state["completed"] = True
             self._close_exact_automation_write_attempt(state)
             self._automation_trace(
                 state["write_token"],
                 "delta_single_pass",
                 "ranges={} ticks={} correction_writes=0".format(
-                    len(state["intervals"]),
+                    len(state["write_intervals"]),
                     self.AUTOMATION_EXACT_POST_COMMIT_SETTLE_TICKS
                 )
             )
@@ -20344,18 +20372,26 @@ class Tap(ControlSurface):
 
     def _start_settled_exact_automation_delta(
             self, context, envelope, final_steps, intervals,
-            automation_should_re_enable=False, required_domain_end=None,
-            trace_token=None):
+            automation_before=None, required_domain_end=None,
+            trace_token=None, single_point_edit=False):
         """Start one undo-grouped clear/wait/create delta transaction."""
+        # Keep the complete dependency range for read-back and acknowledgement.
+        # Live can report an override *after* Undo closes if the clear removed
+        # every event for one callback, even when playback is already active.
+        write_intervals = intervals
+        if (single_point_edit and required_domain_end is None
+                and automation_before is not None and automation_before[0] == 1):
+            write_intervals = self._exact_delta_write_intervals(
+                context.get("snapshot", ()), final_steps, intervals
+            )
         state = {
             "context": context,
             "envelope": envelope,
             "final_steps": tuple(final_steps),
             "intervals": tuple(intervals),
+            "write_intervals": tuple(write_intervals),
             "write_token": str(trace_token or ""),
-            "automation_should_re_enable": bool(
-                automation_should_re_enable
-            ),
+            "automation_before": automation_before,
             "group_creation_reversed": {},
             "undo_step_attempted": True,
             "undo_step_started": self._begin_undo_step(),
@@ -20505,7 +20541,6 @@ class Tap(ControlSurface):
         context = state["context"]
         envelope = state["envelope"]
         write_token = state["write_token"]
-        automation_was_enabled = state["automation_was_enabled"]
         try:
             if (not liveobj_valid(context.get("clip"))
                     or not liveobj_valid(context.get("device_param"))
@@ -20650,10 +20685,7 @@ class Tap(ControlSurface):
                 state["intervals"],
                 write_token
             )
-            self._re_enable_after_automation_write(
-                context["device_param"],
-                automation_was_enabled or envelope is not None
-            )
+            self._report_written_automation()
             self._refresh_parameter_metadata_on_automation_change()
         except Exception as e:
             self._debug_log(
@@ -20806,9 +20838,7 @@ class Tap(ControlSurface):
                 write_token, "delta_expected_events", final_steps, intervals
             )
 
-        automation_was_enabled = self._parameter_automation_is_enabled(
-            context["device_param"]
-        )
+        automation_before = self._automation_write_state(context["device_param"])
         if envelope is None and hasattr(context["clip"], "create_automation_envelope"):
             try:
                 envelope = context["clip"].create_automation_envelope(
@@ -20828,9 +20858,13 @@ class Tap(ControlSurface):
             envelope,
             final_steps,
             intervals,
-            automation_was_enabled or envelope is not None,
+            automation_before,
             required_domain_end if expands_domain else None,
-            trace_token=write_token
+            trace_token=write_token,
+            single_point_edit=(
+                len(operation_entries) == 1
+                and operation_entries[0].startswith(("R:", "I:"))
+            )
         )
         if not delta_state:
             self._automation_write_error_response(
@@ -20854,7 +20888,6 @@ class Tap(ControlSurface):
             "intervals": intervals,
             "sample_duration": sample_duration,
             "write_token": write_token,
-            "automation_was_enabled": automation_was_enabled,
             "expands_domain": expands_domain,
             "previous_domain": previous_domain,
             "required_domain_end": required_domain_end,
@@ -21035,11 +21068,20 @@ class Tap(ControlSurface):
         }
 
     def _close_exact_automation_write_attempt(self, state):
+        # Both writers close here after creation. The later audit (including
+        # failure cleanup) must never restore again or act on a newer edit.
+        attempted = state.get("undo_step_attempted", False)
         undo_step_started = bool(state.get("undo_step_started", False))
         state["undo_step_started"] = False
         state["undo_step_attempted"] = False
-        if undo_step_started:
-            self._end_undo_step(True)
+        try:
+            if attempted and state.get("automation_before") is not None:
+                self._restore_written_automation(
+                    state["context"]["device_param"], state["automation_before"]
+                )
+        finally:
+            if undo_step_started:
+                self._end_undo_step(True)
 
     def _retry_exact_automation_full_write(self, state, status):
         self._debug_log(
@@ -21068,13 +21110,6 @@ class Tap(ControlSurface):
             self._automation_exact_stream = None
         if not state.get("completed", False):
             state["completed"] = True
-            if (state.get("automation_should_re_enable", False)
-                    and not self._parameter_automation_is_enabled(
-                        state["context"]["device_param"]
-                    )):
-                self._re_enable_parameter_automation(
-                    state["context"]["device_param"]
-                )
             self._close_exact_automation_write_attempt(state)
         coordinator = getattr(self, "_automation_transfer", None)
         if coordinator is not None:
@@ -21848,7 +21883,7 @@ class Tap(ControlSurface):
             )
         )
 
-        automation_was_enabled = self._parameter_automation_is_enabled(context["device_param"])
+        automation_before = self._automation_write_state(context["device_param"])
         created_envelope = False
         if envelope is None and hasattr(context["clip"], "create_automation_envelope"):
             try:
@@ -21875,7 +21910,7 @@ class Tap(ControlSurface):
             "envelope_ready",
             "created={} prior_automation_enabled={}".format(
                 1 if created_envelope else 0,
-                1 if automation_was_enabled else 0
+                1 if automation_before and automation_before[0] == 1 else 0
             )
         )
 
@@ -21957,7 +21992,7 @@ class Tap(ControlSurface):
             "decoupled_info": decoupled_info,
             "write_token": stream_id,
             "compact_response": False,
-            "automation_should_re_enable": automation_was_enabled or envelope is not None,
+            "automation_before": automation_before,
             "time_groups": time_groups,
             "curve_group_indexes": tuple(reversed(curved_group_indexes)),
             "point_group_index": 0,
@@ -22351,13 +22386,6 @@ class Tap(ControlSurface):
                 )
                 return
 
-            if (state.get("automation_should_re_enable", False)
-                    and not self._parameter_automation_is_enabled(
-                        context["device_param"]
-                    )):
-                self._re_enable_parameter_automation(
-                    context["device_param"]
-                )
             self._close_exact_automation_write_attempt(state)
             state["stream_processing"] = False
             state["awaiting_final_audit"] = True
@@ -22594,7 +22622,7 @@ class Tap(ControlSurface):
             if not normalized_write_intervals:
                 normalized_write_intervals = ((write_start, write_end),)
 
-        automation_was_enabled = self._parameter_automation_is_enabled(context["device_param"])
+        automation_before = self._automation_write_state(context["device_param"])
         created_envelope = False
         undo_step_attempted = False
         undo_step_started = False
@@ -22675,7 +22703,7 @@ class Tap(ControlSurface):
             "write_token": write_token,
             "compact_response": compact_response,
             "single_pass_full": single_pass_full,
-            "automation_should_re_enable": automation_was_enabled or envelope is not None,
+            "automation_before": automation_before,
             "time_groups": physical_time_groups,
             "audit_time_groups": audit_time_groups,
             "next_group_index": 0,
@@ -22944,13 +22972,6 @@ class Tap(ControlSurface):
                 # coefficients only when the undo transaction closes. Audit
                 # that committed state on a later callback, never the transient
                 # in-transaction representation.
-                if (state.get("automation_should_re_enable", False)
-                        and not self._parameter_automation_is_enabled(
-                            context["device_param"]
-                        )):
-                    self._re_enable_parameter_automation(
-                        context["device_param"]
-                    )
                 self._close_exact_automation_write_attempt(state)
                 state["awaiting_final_audit"] = True
                 if isinstance(state, ExactAutomationWriteTransaction):
@@ -23250,9 +23271,7 @@ class Tap(ControlSurface):
         )
         self._complete_exact_automation_full_write(state)
         self._send_sys_ex_message(response, 0x31)
-        self._re_enable_after_automation_write(
-            context["device_param"], state["automation_should_re_enable"]
-        )
+        self._report_written_automation()
         self._refresh_parameter_metadata_on_automation_change()
 
     def _complete_exact_automation_full_write(self, state):
@@ -23292,9 +23311,7 @@ class Tap(ControlSurface):
         self._automation_write_error_response(
             context["control_index"], state["write_token"], context=context
         )
-        self._re_enable_after_automation_write(
-            context["device_param"], state.get("automation_should_re_enable", False)
-        )
+        self._report_written_automation()
 
     def _set_automation_envelope(self, message):
         try:
@@ -23383,7 +23400,7 @@ class Tap(ControlSurface):
                 self._automation_write_error_response(control_index, write_token)
                 return
 
-            automation_was_enabled = self._parameter_automation_is_enabled(device_param)
+            automation_before = self._automation_write_state(device_param)
             clip = clip_slot.clip
             envelope = None
             if hasattr(clip, 'automation_envelope'):
@@ -23391,7 +23408,6 @@ class Tap(ControlSurface):
                     envelope = clip.automation_envelope(device_param)
                 except Exception:
                     envelope = None
-            automation_should_re_enable = automation_was_enabled or envelope is not None
             previous_authored_steps = self._authored_automation_steps(clip, device_param, control_index)
 
             current_normalized = self._parameter_normalized_value(device_param)
@@ -23451,8 +23467,6 @@ class Tap(ControlSurface):
                 if envelope is None and hasattr(clip, 'create_automation_envelope'):
                     try:
                         envelope = clip.create_automation_envelope(device_param)
-                        if envelope is not None:
-                            automation_should_re_enable = True
                     except Exception:
                         envelope = None
 
@@ -23516,7 +23530,7 @@ class Tap(ControlSurface):
                         ))
                     )
                     self._send_sys_ex_message(response, 0x31)
-                    self._re_enable_after_automation_write(device_param, automation_should_re_enable)
+                    self._finish_automation_write(device_param, automation_before)
                     self._refresh_parameter_metadata_on_automation_change()
                     return
 
@@ -23657,8 +23671,6 @@ class Tap(ControlSurface):
             if envelope is None and hasattr(clip, 'create_automation_envelope'):
                 try:
                     envelope = clip.create_automation_envelope(device_param)
-                    if envelope is not None:
-                        automation_should_re_enable = True
                 except Exception:
                     envelope = None
 
@@ -23780,48 +23792,64 @@ class Tap(ControlSurface):
                 ))
             )
             self._send_sys_ex_message(response, 0x31)
-            self._re_enable_after_automation_write(device_param, automation_should_re_enable)
+            self._finish_automation_write(device_param, automation_before)
             self._refresh_parameter_metadata_on_automation_change()
         except Exception as e:
             self._debug_log("Error setting automation envelope: {}".format(str(e)))
 
-    def _parameter_automation_is_enabled(self, device_param):
+    def _automation_write_state(self, device_param):
+        """Snapshot the target and Live's independent, song-wide indicator."""
         try:
-            return bool(device_param and liveobj_valid(device_param) and hasattr(device_param, 'automation_state') and int(device_param.automation_state) == 1)
+            if device_param and liveobj_valid(device_param):
+                state = int(device_param.automation_state)
+            else:
+                return None
         except Exception:
-            return False
-
-    def _re_enable_after_automation_write(self, device_param, should_re_enable=True):
+            return None
         try:
-            if not should_re_enable or not device_param or not liveobj_valid(device_param):
-                return
+            button = bool(self.song().re_enable_automation_enabled)
+        except Exception:
+            button = None
+        return state, button
 
-            # Exact writers re-enable inside their open undo transaction. Do
-            # not create a second user-visible Undo item by invoking Live's
-            # re-enable commands again when the parameter is already enabled.
-            if self._parameter_automation_is_enabled(device_param):
-                self._send_re_enable_automation_enabled(force=True)
-                return
-            self._re_enable_parameter_automation(device_param)
-            self.schedule_message(1, lambda: self._re_enable_written_automation_if_needed(device_param))
-            self.schedule_message(3, lambda: self._re_enable_written_automation_if_needed(device_param))
+    def _restore_written_automation(self, device_param, before):
+        # Live states: 0 = no automation, 1 = active, 2 = overridden.
+        # Preserve an override that already existed before this edit.
+        if before is None or before[0] not in (0, 1):
+            return
+        after = self._automation_write_state(device_param)
+        if after is None:
+            return
+        # Clearing the last event can light the button even when playback
+        # already reports active again after creation. Only a new light is
+        # relevant here. Never reset another control with Song.re_enable_automation.
+        newly_lit = before[1] is False and after[1] is True
+        if after[0] != 2 and not (after[0] == 1 and newly_lit):
+            return
+        try:
+            # A real dial or mixer gesture can overlap the clear/create gap.
+            for index in self._active_high_resolution_gestures:
+                if self._current_connected_parameter_for_control(index) == device_param:
+                    return
+            for parameter, _undo in self._active_mixer_control_gestures.values():
+                if parameter == device_param:
+                    return
+            device_param.re_enable_automation()
+        except Exception as e:
+            # A failed restore must not reject a successfully written envelope.
+            self._debug_log("Error restoring written automation: {}".format(str(e)))
+
+    def _finish_automation_write(self, device_param, before):
+        self._restore_written_automation(device_param, before)
+        self._report_written_automation()
+
+    def _report_written_automation(self):
+        # Status only. By the time an exact acknowledgement goes out, the
+        # next gesture may already be in progress.
+        try:
             self._send_re_enable_automation_enabled(force=True)
         except Exception as e:
-            self._debug_log("Error re-enabling written automation: {}".format(str(e)))
-
-    def _re_enable_parameter_automation(self, device_param):
-        if hasattr(device_param, 're_enable_automation'):
-            device_param.re_enable_automation()
-        if hasattr(self.song(), 're_enable_automation'):
-            self.song().re_enable_automation()
-
-    def _re_enable_written_automation_if_needed(self, device_param):
-        try:
-            if device_param and liveobj_valid(device_param) and not self._parameter_automation_is_enabled(device_param):
-                self._re_enable_parameter_automation(device_param)
-                self._send_re_enable_automation_enabled(force=True)
-        except Exception as e:
-            self._debug_log("Error retrying written automation re-enable: {}".format(str(e)))
+            self._debug_log("Error reporting written automation: {}".format(str(e)))
 
     def _authored_automation_steps_match_samples(self, steps, samples):
         if not steps or not samples:
