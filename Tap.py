@@ -62,7 +62,7 @@ import time
 from types import MappingProxyType
 
 
-secret_version_number = 62
+secret_version_number = 63
 
 
 mixer, transport = None, None
@@ -481,6 +481,7 @@ class Tap(ControlSurface):
             self._actively_edited_groove_index = None
             self._pending_note_add_transaction = None
             self._track_list_signature = None
+            self._track_metadata_subjects = set()
             self._last_group_fold_states = None
             self._last_group_hidden_states = None
             self._group_state_dirty = True
@@ -568,6 +569,7 @@ class Tap(ControlSurface):
 
             # making a song instance
             self.song_instance = self.song()
+            self._song_master_track = self.song_instance.master_track
             
             self._last_playing_pos_sent = 0.0
             self._ensure_follow_action_song_listeners(self.song_instance)
@@ -575,6 +577,14 @@ class Tap(ControlSurface):
             self._load_follow_actions_from_names(force_send=True)
             self._sync_follow_action_runtime_listeners()
             self._start_periodic_execution()
+            # Live can replace the surface without changing either MIDI port.
+            # Give the ports time to open and stop announcing once Tap replies.
+            self.schedule_message(2, self._announce_project_ready)
+            self.schedule_message(20, self._announce_project_ready)
+
+    def _announce_project_ready(self):
+        if not self.was_initialized:
+            self._send_sys_ex_message("R|{}".format(secret_version_number), 0x56)
 
     def _schedule_main_thread(self, delay_seconds, callback, args=()):
         """Run Live API work on ControlSurface's main scheduling thread."""
@@ -7064,45 +7074,25 @@ class Tap(ControlSurface):
                         self._send_parameter_feedback(control_index, device_param, force_display=True)
 
     def _connection_established(self, value):
-        if value:            
-            # self.log_message("Connection App to Ableton (still) works!")
-            # send midi note on channel 3, note number 1 to confirm handshake
-            midi_event_bytes = (0x90 | 0x03, 0x01, secret_version_number)
-            self._send_midi(midi_event_bytes)
-            was_initialized = self.was_initialized
-            
-            # initializing everything else if this is not just the handshake
-            if self.was_initialized is False:
-                self.was_initialized = True
-                self.old_clips_array = []
-                self._follow_action_track_signature = self._track_signature(self.song().tracks)
-                self._on_tracks_changed()
-                song = self.song()
-                self._initialize_buttons()
-                self._update_mixer_and_tracks()
-                self._set_selected_track_implicit_arm()
-                selected_track = song.view.selected_track
-                self._send_selected_track_index(selected_track)
-                self._on_selected_track_changed.subject = song.view
-                # updating scale
-                self._on_scale_changed()
-                # track = self.song().view.selected_track
-                # track.view.add_selected_device_listener(self._on_selected_device_changed)
-                # self.song().view.add_selected_scene_listener(self._on_selected_scene_changed)
-                self._ensure_song_listeners(song)
-                # updating tempo and metronome
-                self._update_tempo()
-                self._update_metronome()
-                # rest
-                self._setup_device_control()
-                self._register_clip_listeners()
-                self._send_current_project_state()
-                self._start_periodic_execution()
-            
-            # Liveness handshakes are ACK-only after initialization. A Set
-            # replacement performs its own explicit state send.
-            if was_initialized:
-                self._check_for_new_song()
+        if not value:
+            return
+        self._send_midi((0x93, 0x01, secret_version_number))
+        if self.was_initialized:
+            # An ordinary liveness probe is ACK-only.
+            self._check_for_new_song()
+            return
+
+        self._check_for_follow_action_song_change()
+        song = self.song()
+        self.was_initialized = True
+        self._follow_action_track_signature = self._track_signature(song.tracks)
+        self._initialize_buttons()
+        self._set_selected_track_implicit_arm()
+        self._on_selected_track_changed.subject = song.view
+        self._ensure_song_listeners(song)
+        self._setup_device_control()
+        self._register_clip_listeners()
+        self._send_current_project_state()
 
     def _transport_toggle_value(self, value):
         if value:
@@ -7116,7 +7106,7 @@ class Tap(ControlSurface):
                 pass
 
     def _send_project(self, value):
-        if value:
+        if value and self.was_initialized and not self._check_for_new_song():
             self._send_current_project_state()
 
     def _start_periodic_execution(self):
@@ -7288,11 +7278,15 @@ class Tap(ControlSurface):
         self._send_binary_sys_ex_message(payload, 0x49)
     
     def _periodic_execution(self):
-        self._periodic_check()
-        if self.periodic_timer == 1:
-            self._periodic_timer_ref = self._schedule_main_thread(
-                0.3, self._periodic_execution
-            )
+        try:
+            self._periodic_check()
+        finally:
+            # A Live proxy can be invalidated mid-callback during a Set load.
+            # Keep the next Set check scheduled even in that case.
+            if self.periodic_timer == 1:
+                self._periodic_timer_ref = self._schedule_main_thread(
+                    0.3, self._periodic_execution
+                )
 
     def _periodic_check(self):
         periodic_started_at = self._performance_diagnostics.start_operation()
@@ -7369,7 +7363,10 @@ class Tap(ControlSurface):
 
     def _ensure_song_listeners(self, song):
         self._ensure_song_listener(song, "tracks", self._on_tracks_changed)
+        self._ensure_song_listener(song, "return_tracks", self._on_return_tracks_changed)
         self._ensure_song_listener(song, "scenes", self._on_scenes_changed)
+        self._selected_scene_view = song.view
+        self._ensure_song_listener(self._selected_scene_view, "selected_scene", self._on_selected_scene_changed)
         self._ensure_song_listener(song, "scale_name", self._on_scale_changed)
         self._ensure_song_listener(song, "root_note", self._on_scale_changed)
         self._ensure_song_listener(song, "tempo", self._update_tempo)
@@ -7402,8 +7399,13 @@ class Tap(ControlSurface):
     def _remove_song_listeners(self, song):
         if song is None:
             return
+        self._sync_track_metadata_listeners(())
+        if getattr(self, "_selected_scene_view", None) is not None:
+            self._remove_song_listener(self._selected_scene_view, "selected_scene", self._on_selected_scene_changed)
+            self._selected_scene_view = None
         for listener_name, listener in (
             ("tracks", self._on_tracks_changed),
+            ("return_tracks", self._on_return_tracks_changed),
             ("scenes", self._on_scenes_changed),
             ("scale_name", self._on_scale_changed),
             ("root_note", self._on_scale_changed),
@@ -7467,24 +7469,29 @@ class Tap(ControlSurface):
 
     def _send_selected_track_state(self):
         try:
-            selected_track = self.song().view.selected_track
+            song = self.song()
+            selected_track = song.view.selected_track
             self._send_selected_track_index(selected_track)
             track_has_midi_input = 1 if selected_track and selected_track.has_midi_input else 0
             self._send_sys_ex_message(str(track_has_midi_input), 0x0B)
+            self._send_selected_clip_slot(self._find_track_index(song.view.selected_scene, song.scenes))
+            self._set_up_notes_playing(selected_track)
+            self._send_track_local_control_state(selected_track)
         except Exception:
             pass
 
-    def _send_selected_device_state(self):
+    def _send_selected_device_state(self, rebind=False):
         try:
             selected_track = self.song().view.selected_track
             selected_device = selected_track.view.selected_device if selected_track else None
-            if self._track_device_is_selected():
-                self._last_automation_signature = None
-                self._on_device_changed()
-                return
-            if hasattr(self, "_device") and hasattr(self._device, "set_device"):
+            track_controls = self._track_device_is_selected()
+            if selected_device is None and selected_track and selected_track.devices:
+                selected_device = selected_track.devices[0]
+            if rebind or not track_controls:
                 self._device.set_device(selected_device)
-            if selected_device:
+            if rebind and not self.mixer_status and not track_controls:
+                self._connect_device_controls()
+            if selected_device and not track_controls:
                 self._clear_cached_metadata(selected_device)
             self._last_automation_signature = None
             self._on_device_changed()
@@ -7492,39 +7499,51 @@ class Tap(ControlSurface):
             pass
 
     def _send_current_project_state(self):
-        # Tap clears its pad names on reconnect even if the rack is unchanged.
-        self._last_drum_pad_names_payload = None
-        self._last_drum_pad_note = None
-        self.old_clips_array = []
-        self._invalidate_track_sliced_simpler()
-        self._sync_selected_track_device_topology_listener()
-        self._group_state_dirty = True
+        # 0x56 mirrors TapProjectSnapshot: generation, tracks, returns (excluding
+        # Main), scenes. A full snapshot must stand alone after a route change.
+        song = self.song()
         self._project_snapshot_generation += 1
         snapshot_generation = self._project_snapshot_generation
         self._send_sys_ex_message(
-            "B|{}|{}|{}".format(
-                snapshot_generation,
-                len(self.song().tracks),
-                len(self.song().scenes),
+            "B|{}|{}|{}|{}".format(
+                snapshot_generation, len(song.tracks), len(song.return_tracks), len(song.scenes)
             ),
             0x56,
         )
+        self._last_drum_pad_names_payload = None
+        self._last_drum_pad_note = None
+        self._last_sent_eq8_visualization_state = None
+        self._last_visual_feedback_payload = None
+        self._last_sent_playing_pos_cc_pair = None
+        self._last_selected_clip_notes_signature = None
+        self._last_sent_metadata = None
+        self._last_drum_pad_metadata = None
+        self.old_clips_array = []
+        self._invalidate_track_sliced_simpler()
+        self._sync_selected_track_device_topology_listener()
         self._send_transport_state(force=True)
         self._send_session_record_state(force=True)
+        self._send_scale_state()
         self._update_tempo()
         self._update_metronome()
-        self._send_re_enable_automation_enabled()
+        if self._mixer_meter_targets:
+            self._sync_visible_meter_listeners({})
         self._update_mixer_and_tracks(force_metadata=True)
+        self._send_re_enable_automation_enabled(force=True)
         self._send_scene_names()
-        self._sync_group_fold_state_listeners()
         self._send_selected_track_state()
         # Send repeat feedback after the selected-track message so Tap cannot
         # clear the newly restored state while processing the track change.
         self._restore_note_repeat_for_selected_track(force_feedback=True)
         self._send_mpe_state()
-        self._send_selected_device_state()
+        previous_simpler = self._simpler_device
+        self._send_selected_device_state(rebind=True)
+        if previous_simpler is self._simpler_device and liveobj_valid(previous_simpler):
+            self._send_simpler_state()
+            self._send_simpler_playhead(force=True)
         self._load_follow_actions_from_names(force_send=True)
         self._update_clip_slots()
+        self._send_audio_clip_state(force=True)
         self._send_sys_ex_message("E|{}".format(snapshot_generation), 0x56)
         self._check_clip_playing_status(force=True)
         if self.seq_status:
@@ -7633,18 +7652,43 @@ class Tap(ControlSurface):
     def _on_re_enable_automation_enabled_changed(self):
         self._send_re_enable_automation_enabled()
 
+    def _same_live_set(self, song):
+        # A retained Song proxy can outlive the Set. Main belongs to the Set
+        # and stays stable on ordinary track edits, including delete-all.
+        return song == self.song_instance and not liveobj_changed(
+            self._song_master_track, song.master_track
+        )
+
     def _check_for_new_song(self):
         if not self.was_initialized:
             return False
         current_song = self.song()
-        if current_song == self.song_instance:
+        if self._same_live_set(current_song):
             return False
 
         old_song = self.song_instance
         self._invalidate_native_parameter_cache()
         self._invalidate_deferred_remote_refreshes()
         self.stop_step_seq()
+        self._flush_playing_note_feedback()
+        self._cancel_bank_metadata_refreshes()
+        self._cancel_smooth_macro_randomize()
+        self._clear_track_metadata_cache()
+        self._disconnect_device_controls()
+        self._remove_parameter_source_listener()
+        self._remove_simpler_listeners()
+        self._disconnect_simpler_decorator()
+        self._simpler_waveform_generation += 1
+        self._simpler_device = None
+        self._simpler_sample = None
+        self._remove_audio_clip_listeners()
+        self._audio_clip_listener_clip = None
+        self._audio_clip_listener_slot = None
+        self._audio_clip_waveform_generation += 1
+        self._last_audio_clip_state = None
+        self._last_audio_clip_playback_state = None
         self._remove_drum_pad_name_listeners()
+        self._drum_rack_device = None
         try:
             if self._note_repeat is not None:
                 self._note_repeat.enabled = False
@@ -7663,6 +7707,11 @@ class Tap(ControlSurface):
         self._remove_follow_action_song_listeners()
         self._remove_song_listeners(old_song)
         self.song_instance = current_song
+        self._song_master_track = current_song.master_track
+        self._track_control_selection_by_track.clear()
+        self._track_control_bank_index_by_track.clear()
+        self._track_midi_control_values_by_track.clear()
+        self._track_device_selected = self._track_device_is_selected()
         self._finalize_automation_pencil_stroke()
         self._finalize_exact_automation_stream()
         self._clear_automation_contexts()
@@ -7683,19 +7732,19 @@ class Tap(ControlSurface):
         self._ensure_follow_action_song_listeners(current_song)
         self._ensure_song_listeners(current_song)
         self._on_selected_track_changed.subject = current_song.view
-        self._update_tempo()
-        self._on_scale_changed()
+        self._set_selected_track_implicit_arm()
         self._register_clip_listeners()
         self._send_current_project_state()
         return True
 
     def _check_for_follow_action_song_change(self):
         current_song = self.song()
-        if current_song == self.song_instance:
+        if self._same_live_set(current_song):
             return False
 
         self._invalidate_deferred_remote_refreshes()
         self.song_instance = current_song
+        self._song_master_track = current_song.master_track
         self._follow_action_track_signature = self._track_signature(current_song.tracks)
         self._follow_action_rules = {}
         self._active_follow_actions = {}
@@ -12564,15 +12613,27 @@ class Tap(ControlSurface):
                 except Exception:
                     pass
 
-    def _on_tracks_changed(self):
-        self._mutator_clip_presence_dirty = True
-        self._invalidate_track_sliced_simpler()
-        self._group_state_dirty = True
+    def _clear_track_metadata_cache(self):
         if self._metadata_recheck_timer:
             self._metadata_recheck_timer.cancel()
             self._metadata_recheck_timer = None
         self._metadata_cache.clear()
         self._metadata_send_seq_by_device.clear()
+
+    def _on_return_tracks_changed(self):
+        if self._check_for_new_song():
+            return
+        self._update_mixer_and_tracks()
+        self._send_selected_track_state()
+        self._send_selected_device_state()
+
+    def _on_tracks_changed(self):
+        if self._check_for_new_song():
+            return
+        self._mutator_clip_presence_dirty = True
+        self._invalidate_track_sliced_simpler()
+        self._group_state_dirty = True
+        self._clear_track_metadata_cache()
         self._sync_follow_actions_to_track_topology()
         self._update_mixer_and_tracks()
         self._sync_group_fold_state_listeners()
@@ -12675,6 +12736,8 @@ class Tap(ControlSurface):
                     self._remove_output_meter_listener_pair(track, left_listener, right_listener)
                     listener_map.pop(track, None)
 
+        if not audio_targets:
+            return
         return_tracks = self.song().return_tracks
         master_track = self.song().master_track
         for index, track in audio_targets.items():
@@ -12823,6 +12886,16 @@ class Tap(ControlSurface):
     def _send_track_input_states(self, tracks=None):
         self._send_sys_ex_message(",".join(self._track_input_state_codes(tracks)), 0x0C)
 
+    def _sync_track_metadata_listeners(self, tracks):
+        subjects = set(tracks)
+        for track in self._track_metadata_subjects - subjects:
+            for field in ("name", "color"):
+                self._remove_song_listener(track, field, self._on_color_name_changed)
+        for track in subjects - self._track_metadata_subjects:
+            for field in ("name", "color"):
+                self._ensure_song_listener(track, field, self._on_color_name_changed)
+        self._track_metadata_subjects = subjects
+
     def _update_mixer_and_tracks(self, force_metadata=False):
         tracks = list(self.song().tracks)
         return_tracks = list(self.song().return_tracks)
@@ -12878,16 +12951,10 @@ class Tap(ControlSurface):
             self._send_sys_ex_message(",".join(self._escape_sysex_string(name) for name in return_track_names), 0x06)
             self._send_sys_ex_message("-".join(return_track_colors), 0x07)
 
-        self._send_group_fold_states_if_changed(tracks)
+        self._send_group_fold_states_if_changed(tracks, force=force_metadata)
         self._group_state_dirty = False
         self._sync_group_fold_state_listeners(tracks)
-        
-        for track in tracks:
-            if not track.color_has_listener(self._on_color_name_changed):
-                track.add_color_listener(self._on_color_name_changed)
-            if not track.name_has_listener(self._on_color_name_changed):
-                track.add_name_listener(self._on_color_name_changed)
-
+        self._sync_track_metadata_listeners(tracks + return_tracks + [master_track])
         self._set_up_mixer_controls()
 
     def _create_mixer_automation_control(self, control_type, midi_channel, cc, channel_type, track_index, parameter_name, send_index=None):
@@ -12903,6 +12970,10 @@ class Tap(ControlSurface):
         parameter = self._mixer_parameter(channel_type, track_index, parameter_name, send_index)
         if parameter and liveobj_valid(parameter):
             control.connect_to(parameter)
+        # A new strip can reuse the previous Set's channel and CC. Seed its
+        # value immediately, including zero for a send that no longer exists.
+        normalized = self._parameter_normalized_value(parameter) if liveobj_valid(parameter) else 0.0
+        self.send_cc(cc, midi_channel, normalized * 127)
         self._mixer_automation_controls.append(control)
         self._register_mixer_automation_status(midi_channel, cc, channel_type, track_index, parameter_name, send_index)
         return control
@@ -12913,6 +12984,8 @@ class Tap(ControlSurface):
             lambda value, channel_type=channel_type, track_index=track_index, property_name=property_name:
                 self._on_mixer_toggle_control_value(value, channel_type, track_index, property_name)
         )
+        track = self._mixer_track(channel_type, track_index)
+        self.send_cc(cc, midi_channel, 127 if liveobj_valid(track) and getattr(track, property_name) else 0)
         self._mixer_automation_controls.append(control)
         return control
 
@@ -13505,14 +13578,7 @@ class Tap(ControlSurface):
         for track, listener in list(self._track_playing_slot_listeners.items()):
             self._remove_track_playing_slot_listener(track, listener)
 
-        for track, (left_listener, right_listener) in list(self._track_level_listeners.items()):
-            self._remove_output_meter_listener_pair(track, left_listener, right_listener)
-
-        for return_track, (left_listener, right_listener) in list(self._return_level_listeners.items()):
-            self._remove_output_meter_listener_pair(return_track, left_listener, right_listener)
-        
-        self._track_level_listeners.clear()
-        self._return_level_listeners.clear()
+        self._sync_visible_meter_listeners({})
         self._clip_listener_track_slots.clear()
         self._clip_slot_listeners.clear()
         self._track_arm_listeners.clear()
@@ -14121,12 +14187,15 @@ class Tap(ControlSurface):
             # self.periodic_timer = 0
             pass
 
-    def _on_scale_changed(self):
+    def _send_scale_state(self):
         song = self.song()
         scale = song.scale_name
         root = song.root_note
         scale_string = "{};{}".format(self._escape_sysex_string(scale), root)
         self._send_sys_ex_message(scale_string, 0x0A)
+
+    def _on_scale_changed(self):
+        self._send_scale_state()
         self._schedule_mutator_scale_root_sync()
         rebuilt_flin = self._rebuild_visible_melodic_flin()
         if not rebuilt_flin:
@@ -27669,16 +27738,4 @@ class Tap(ControlSurface):
             self.re_enable_parameter_automation_button.remove_value_listener(self._arm_re_enable_automation_from_next_encoder)
         song = getattr(self, 'song_instance', None) or self.song()
         self._remove_song_listeners(song)
-        # Clean up level listeners
-        for track, (left_listener, right_listener) in self._track_level_listeners.items():
-            self._remove_output_meter_listener_pair(track, left_listener, right_listener)
-
-        for track, (left_listener, right_listener) in self._return_level_listeners.items():
-            self._remove_output_meter_listener_pair(track, left_listener, right_listener)
-
-        if self._master_level_listeners:
-            master_track = self.song().master_track
-            left_listener, right_listener = self._master_level_listeners.get(master_track, (None, None))
-            self._remove_output_meter_listener_pair(master_track, left_listener, right_listener)
-        
         super(Tap, self).disconnect()

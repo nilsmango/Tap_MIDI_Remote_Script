@@ -10,7 +10,8 @@ import time
 import unittest
 import wave
 from collections import namedtuple
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import Mock
 
 from tap_wave import PCM16MonoWaveReader, decode_pcm_waveform, pcm16_peak
 
@@ -135,6 +136,7 @@ def extracted_method(name):
         "re": re,
         "struct": struct,
         "liveobj_valid": lambda value: value is not None,
+        "liveobj_changed": lambda old, new: old is not new,
         "secret_version_number": SECRET_VERSION_NUMBER,
         "PERFORMANCE_DIAGNOSTICS_ENABLED": False,
     }
@@ -1098,7 +1100,7 @@ class TransportTests(unittest.TestCase):
         harness._handle_mixer_control([0xF0, 0x28, 0x25, 7, 0xF7])
         harness._handle_mixer_control([0xF0, 0x28, 0x25, 7, 0xF7])
 
-        self.assertEqual(SECRET_VERSION_NUMBER, 62)
+        self.assertEqual(SECRET_VERSION_NUMBER, 63)
         self.assertAlmostEqual(harness.parameter.value, 100.0 / 127.0)
         self.assertEqual(harness.parameter.begin_count, 1)
         self.assertEqual(harness.parameter.end_count, 1)
@@ -7748,19 +7750,102 @@ class TransportTests(unittest.TestCase):
         direct._send_chunked_binary_sys_ex_message((1, 2, 3), 0x0E)
         self.assertEqual(direct.messages, [(0xF0, 0x0E, 0x01, ord("!"), 1, 2, 3, 0xF7)])
 
-    def test_liveness_path_no_longer_resends_project_state(self):
-        method = next(
-            node for node in tap_class_node().body
-            if isinstance(node, ast.FunctionDef) and node.name == "_connection_established"
+    def test_startup_announces_until_first_probe_then_ordinary_probes_are_ack_only(self):
+        announce = extracted_method("_announce_project_ready")
+        connect = extracted_method("_connection_established")
+        surface = Mock(was_initialized=False)
+        announce(surface)
+        surface._send_sys_ex_message.assert_called_once_with("R|63", 0x56)
+        connect(surface, 100)
+        connect(surface, 0)
+        announce(surface)
+        connect(surface, 100)
+        self.assertEqual(surface._send_sys_ex_message.call_count, 1)
+        self.assertEqual(surface._send_midi.call_count, 2)
+        surface._send_midi.assert_called_with((0x93, 1, 63))
+        surface._send_current_project_state.assert_called_once_with()
+        surface._initialize_buttons.assert_called_once_with()
+        surface._check_for_new_song.assert_called_once_with()
+
+    def test_rebinding_visible_channels_seeds_levels_toggles_and_missing_sends(self):
+        create_slider = extracted_method("_create_mixer_automation_control")
+        create_toggle = extracted_method("_create_mixer_toggle_control")
+        create_slider.__globals__.update(SliderElement=Mock(), MIDI_CC_TYPE=1)
+        create_toggle.__globals__.update(ButtonElement=Mock(), MIDI_CC_TYPE=1)
+        surface = Mock(_mixer_automation_controls=[])
+        surface._mixer_parameter.return_value = object()
+        surface._parameter_normalized_value.return_value = 0.5
+        surface._mixer_track.return_value = SimpleNamespace(mute=True, solo=False)
+        create_slider(surface, "slider", 2, 0, "track", 0, "volume")
+        create_toggle(surface, 6, 0, "track", 0, "mute")
+        create_toggle(surface, 8, 24, "return", 0, "solo")
+        surface._mixer_parameter.return_value = None
+        create_slider(surface, "slider", 4, 0, "track", 0, "send", 1)
+        self.assertEqual([call.args for call in surface.send_cc.call_args_list],
+                         [(0, 2, 63.5), (0, 6, 127), (24, 8, 0), (0, 4, 0)])
+
+    def test_project_rebind_replaces_old_device_even_for_virtual_track_controls(self):
+        send = extracted_method("_send_selected_device_state")
+        track = SimpleNamespace(devices=[object()], view=SimpleNamespace(selected_device=None))
+        surface = Mock(mixer_status=False)
+        surface.song.return_value.view.selected_track = track
+        surface._track_device_is_selected.return_value = False
+        send(surface, rebind=True)
+        surface._device.set_device.assert_called_once_with(track.devices[0])
+        surface._connect_device_controls.assert_called_once_with()
+        surface._on_device_changed.assert_called_once_with()
+        surface._track_device_is_selected.return_value = True
+        track.devices.clear()
+        send(surface, rebind=True)
+        surface._device.set_device.assert_called_with(None)
+        self.assertEqual(surface._on_device_changed.call_count, 2)
+
+    def test_track_metadata_listeners_follow_the_objects_including_returns_and_main(self):
+        sync = extracted_method("_sync_track_metadata_listeners")
+        surface = Mock(_track_metadata_subjects=set())
+        track, old_return, new_return, main = [object() for _ in range(4)]
+        sync(surface, [track, old_return, main])
+        sync(surface, [track, new_return, main])
+        sync(surface, [track, new_return, main])
+        self.assertEqual(surface._ensure_song_listener.call_count, 8)
+        self.assertEqual(surface._remove_song_listener.call_count, 2)
+        surface._remove_song_listener.assert_any_call(old_return, "name", surface._on_color_name_changed)
+        surface._ensure_song_listener.assert_any_call(new_return, "color", surface._on_color_name_changed)
+        sync(surface, [])
+        self.assertEqual(surface._remove_song_listener.call_count, 8)
+
+    def test_set_replacement_clears_track_keys_and_rebinds_before_one_snapshot(self):
+        check = extracted_method("_check_for_new_song")
+        same = extracted_method("_same_live_set")
+        song = SimpleNamespace(master_track=object(), tracks=[object()], view=object())
+        surface = Mock(
+            was_initialized=True, song_instance=song, _song_master_track=song.master_track,
+            _simpler_waveform_generation=0, _audio_clip_waveform_generation=0,
+            _decoupled_automation_recording_generation=0, mixer_status=False,
+            _track_control_selection_by_track={1: True}, _track_control_bank_index_by_track={1: 3},
+            _track_midi_control_values_by_track={1: {"slide": 1}}, _sysex_buffers={5: "old"},
         )
-        calls = [
-            child.func.attr
-            for child in ast.walk(method)
-            if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
-        ]
-        # One send remains in first-time initialization. There must not be the
-        # previous second resend in the already-initialized liveness branch.
-        self.assertEqual(calls.count("_send_current_project_state"), 1)
+        surface.song.return_value = song
+        surface._same_live_set.side_effect = lambda current: same(surface, current)
+        surface._check_for_new_song.side_effect = lambda: check(surface)
+        self.assertFalse(check(surface))
+        # A Set may have the same Song proxy, same track count and reused keys.
+        song.master_track = object()
+        song.view = object()
+        extracted_method("_send_project")(surface, 100)
+        self.assertIs(surface._on_selected_track_changed.subject, song.view)
+        self.assertEqual(surface._track_control_selection_by_track, {})
+        self.assertEqual(surface._track_control_bank_index_by_track, {})
+        self.assertEqual(surface._track_midi_control_values_by_track, {})
+        self.assertEqual(surface._sysex_buffers, {})
+        self.assertFalse(check(surface))
+        surface._send_current_project_state.assert_called_once_with()
+        actions = [call[0] for call in surface.method_calls]
+        self.assertLess(actions.index("_remove_song_listeners"), actions.index("_ensure_song_listeners"))
+        self.assertLess(actions.index("_register_clip_listeners"), actions.index("_send_current_project_state"))
+        surface.song.return_value = SimpleNamespace(master_track=object(), tracks=[], view=object())
+        self.assertTrue(check(surface))
+        self.assertEqual(surface._send_current_project_state.call_count, 2)
 
     def test_wide_index_records_are_exact_and_support_more_than_127_scenes(self):
         harness = WideIndexHarness()
@@ -7769,17 +7854,36 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(decoded, ([], [128, 16384]))
         self.assertIsNone(harness._decode_wide_index_message(message[:-2] + [0xF7], 0, 2))
 
-    def test_project_snapshot_has_explicit_begin_and_end_markers(self):
-        method = next(
-            node for node in tap_class_node().body
-            if isinstance(node, ast.FunctionDef) and node.name == "_send_current_project_state"
+    def test_project_snapshot_sends_topology_then_selection_then_device_and_grid(self):
+        surface = Mock(_project_snapshot_generation=0, seq_status=False, _simpler_device=None)
+        track = SimpleNamespace(has_midi_input=True)
+        song = SimpleNamespace(
+            tracks=[object(), track], return_tracks=[], scenes=[object(), object(), object()],
+            view=SimpleNamespace(selected_track=track)
         )
-        literal_strings = [
-            child.value for child in ast.walk(method)
-            if isinstance(child, ast.Constant) and isinstance(child.value, str)
-        ]
-        self.assertTrue(any(value.startswith("B|") for value in literal_strings))
-        self.assertTrue(any(value.startswith("E|") for value in literal_strings))
+        song.view.selected_scene = song.scenes[2]
+        surface.song.return_value = song
+        surface._find_track_index.side_effect = lambda item, items: str(items.index(item))
+        surface._send_selected_track_state.side_effect = lambda: selected(surface)
+        selected = extracted_method("_send_selected_track_state")
+        send = extracted_method("_send_current_project_state")
+        send(surface)
+        self.assertEqual(
+            [call.args for call in surface._send_sys_ex_message.call_args_list],
+            [("B|1|2|0|3", 0x56), ("1", 0x0B), ("E|1", 0x56)]
+        )
+        surface._send_selected_clip_slot.assert_called_once_with("2")
+        surface._set_up_notes_playing.assert_called_once_with(track)
+        surface._send_selected_device_state.assert_called_once_with(rebind=True)
+        actions = [call[0] for call in surface.method_calls]
+        order = ["_update_mixer_and_tracks", "_send_scene_names", "_send_selected_track_index",
+                 "_send_selected_clip_slot", "_send_selected_device_state", "_update_clip_slots"]
+        indexes = [actions.index(name) for name in order]
+        self.assertEqual(indexes, sorted(indexes))
+        self.assertLess(actions.index("_send_sys_ex_message"), indexes[0])
+        self.assertGreater(len(actions) - 1 - actions[::-1].index("_send_sys_ex_message"), indexes[-1])
+        send(surface)
+        self.assertEqual(surface._send_sys_ex_message.call_args.args, ("E|2", 0x56))
 
     def test_project_snapshot_replays_unchanged_track_metadata(self):
         source = SOURCE.read_text(encoding="utf-8")
@@ -7839,8 +7943,11 @@ class TransportTests(unittest.TestCase):
             def _send_track_input_states(self, _):
                 self.sent.append((0x0C, "0"))
 
-            def _send_group_fold_states_if_changed(self, _):
-                pass
+            def _send_group_fold_states_if_changed(self, _, force):
+                self.forced_folds = force
+
+            def _sync_track_metadata_listeners(self, subjects):
+                self.subjects = subjects
 
             def _sync_group_fold_state_listeners(self, _):
                 pass
@@ -7858,6 +7965,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(harness.sent, first_send)
         harness._update_mixer_and_tracks(force_metadata=True)
         self.assertEqual(harness.sent, first_send + first_send)
+        self.assertTrue(harness.forced_folds)
+        self.assertEqual(len(harness.subjects), 2)
         self.assertIn((0x02, "1 MIDI"), first_send)
 
     def test_pcm_wave_reader_does_not_require_wave_module(self):
